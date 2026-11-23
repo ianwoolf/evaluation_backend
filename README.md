@@ -1,5 +1,7 @@
 # Evaluation Backend
 
+API 接入示例见 [Evaluation API 接入指南](docs/evaluation-api-integration.md)，包含配置查询、触发、endpoint 覆盖和报告读取。
+
 ## 部署入口：Kubernetes / Docker Compose
 
 两种方式独立部署，配置和数据不自动共享：

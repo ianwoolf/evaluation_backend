@@ -74,6 +74,8 @@ def create_app() -> FastAPI:
     app.include_router(targets_router)
     from evaluation_backend.guardrail_runs import router as guardrail_router
     app.include_router(guardrail_router)
+    from evaluation_backend.swagger import register_evaluation_docs
+    register_evaluation_docs(app, auth_required=mode == 'token')
 
     @app.exception_handler(StorageError)
     async def storage_error(request, error):

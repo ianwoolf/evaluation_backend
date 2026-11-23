@@ -19,7 +19,7 @@ class EvaluationBoundary:
             scope['headers'] = [(k, v) for k, v in scope['headers'] if k != b'x-project-id'] + [(b'x-project-id', project.encode())]
         if scope['method'] in ('POST', 'PUT', 'PATCH'):
             tail = scope['path'].removeprefix('/api/v1/evaluations/')
-            limit = (8_000_000 if tail == 'uploads' or tail.startswith('datasets/') else
+            limit = (8_000_000 if tail == 'uploads' or tail.startswith('datasets/') or tail.endswith('/benchmark-upload') else
                      2_000_000 if tail.endswith('/samples') else 1_000_000 if tail == 'traces' else 40_000)
             chunks, size = [], 0
             while True:

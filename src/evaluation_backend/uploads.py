@@ -39,7 +39,7 @@ def parse_upload(data, filename, schema):
 
 
 @contextmanager
-def xlsx_rows(data, *, max_rows, max_columns):
+def xlsx_workbook(data):
     with zipfile.ZipFile(io.BytesIO(data)) as archive:
         entries = archive.infolist()
         if len(entries) > 2000 or sum(e.file_size for e in entries) > 40_000_000:
@@ -49,27 +49,112 @@ def xlsx_rows(data, *, max_rows, max_columns):
     import openpyxl
     book = openpyxl.load_workbook(io.BytesIO(data), read_only=True, data_only=False, keep_links=False)
     try:
-        if len(book.worksheets) != 1:
-            raise UploadError('Excel must contain exactly one worksheet')
-        sheet = book.worksheets[0]
-        if sheet.max_row and sheet.max_row > max_rows + 1:
-            raise UploadError(f'Too many rows (maximum {max_rows:,})')
-        if sheet.max_column and sheet.max_column > max_columns:
-            raise UploadError('Too many columns')
-
-        def cells():
-            for number, row in enumerate(sheet.iter_rows(), 1):
-                if number > max_rows + 1:
-                    raise UploadError(f'Too many rows (maximum {max_rows:,})')
-                if len(row) > max_columns:
-                    raise UploadError('Too many columns')
-                if any(c.data_type == 'f' for c in row):
-                    raise UploadError('Excel formulas are not supported')
-                yield [c.value for c in row]
-
-        yield cells()
+        yield book
     finally:
         book.close()
+
+
+@contextmanager
+def xlsx_rows(data, *, max_rows, max_columns):
+    with xlsx_workbook(data) as book:
+        if len(book.worksheets) != 1:
+            raise UploadError('Excel must contain exactly one worksheet')
+        yield sheet_rows(book.worksheets[0], max_rows, max_columns)
+
+
+def sheet_rows(sheet, max_rows, max_columns):
+    if sheet.max_row and sheet.max_row > max_rows + 1:
+        raise UploadError(f'Too many rows (maximum {max_rows:,})')
+    if sheet.max_column and sheet.max_column > max_columns:
+        raise UploadError('Too many columns')
+    header_width = 0
+    for number, row in enumerate(sheet.iter_rows(), 1):
+        if number > max_rows + 1:
+            raise UploadError(f'Too many rows (maximum {max_rows:,})')
+        if len(row) > max_columns:
+            raise UploadError('Too many columns')
+        if any(c.data_type == 'f' for c in row):
+            raise UploadError('Excel formulas are not supported')
+        values = [c.value for c in row]
+        if number == 1:
+            while values and values[-1] is None:
+                values.pop()
+            header_width = len(values)
+        elif not any(value is not None for value in values[header_width:]):
+            values = values[:header_width]
+            values.extend([None] * (header_width - len(values)))
+        yield values
+
+
+def parse_benchmark_workbook(data, benchmarks, schemas):
+    if not data or len(data) > MAX_BYTES:
+        raise UploadError('File must contain 1 to 8,000,000 bytes')
+    parsed = []
+    remaining = MAX_ROWS
+    try:
+        with xlsx_workbook(data) as book:
+            expected = {b['name'].casefold(): b['name'] for b in benchmarks}
+            sheets = {sheet.title.casefold(): sheet for sheet in book.worksheets}
+            missing = [name for key, name in expected.items() if key not in sheets]
+            extra = [sheet.title for key, sheet in sheets.items() if key not in expected]
+            if missing or extra or len(book.worksheets) != len(benchmarks):
+                details = []
+                if missing:
+                    details.append(f"Missing tabs: {', '.join(missing)}")
+                if extra:
+                    details.append(f"Unexpected tabs: {', '.join(extra)}")
+                raise UploadError('Workbook must have exactly one tab per benchmark. ' + '. '.join(details))
+            for benchmark, schema in zip(benchmarks, schemas):
+                name = benchmark['name']
+                try:
+                    rows = _parse_rows(sheet_rows(sheets[name.casefold()], remaining, len(schema['fields'])), schema)
+                except UploadError as error:
+                    raise UploadError(f'Tab "{name}": {error}') from None
+                remaining -= len(rows)
+                parsed.append(rows)
+    except UploadError:
+        raise
+    except Exception:
+        raise UploadError('Unable to parse file; use a valid XLSX workbook') from None
+    return parsed
+
+
+def export_benchmark_workbook(benchmarks, schemas):
+    from openpyxl import Workbook
+    from openpyxl.cell import WriteOnlyCell
+    from openpyxl.cell.cell import ILLEGAL_CHARACTERS_RE
+
+    def text_cell(sheet, text):
+        cell = WriteOnlyCell(sheet, value=text)
+        cell.data_type = 's'  # Keep text beginning with "=" or looking like an error literal as text.
+        return cell
+
+    workbook = Workbook(write_only=True)
+    # Validate text before making sheets so a failed export leaves no temporary sheet files.
+    tab_rows = []
+    for benchmark, schema in zip(benchmarks, schemas):
+        fields = schema['fields']
+        rows = [[field['name'] for field in fields]]
+        for record in schema['rows']:
+            row = []
+            for field in fields:
+                value = record.get(field['name'])
+                if value is not None and field['type'] == 'json':
+                    value = json.dumps(value, ensure_ascii=False, allow_nan=False, separators=(',', ':'))
+                row.append(value)
+            rows.append(row)
+        for number, row in enumerate(rows, 1):
+            if any(isinstance(cell, str) and (len(cell) > 32767 or ILLEGAL_CHARACTERS_RE.search(cell)) for cell in row):
+                raise UploadError(f'Tab "{benchmark["name"]}", row {number}: text exceeds Excel’s limits')
+        tab_rows.append((benchmark['name'], rows))
+    for name, rows in tab_rows:
+        sheet = workbook.create_sheet(name)
+        sheet.freeze_panes = 'A2'
+        for row in rows:
+            sheet.append([text_cell(sheet, cell) if isinstance(cell, str) else cell for cell in row])
+    output = io.BytesIO()
+    workbook.save(output)
+    return output.getvalue()
 
 
 def parse_dataset_xlsx(data):
@@ -105,8 +190,10 @@ def _parse_rows(rows, schema):
     header = [x.strip() for x in header]
     fields = {f['name']: f for f in schema['fields']}
     if len(header) != len(set(header)): raise UploadError('Duplicate columns')
-    if set(header) - fields.keys(): raise UploadError('Unknown columns')
-    if any(f['required'] and name not in header for name, f in fields.items()): raise UploadError('Missing required columns')
+    unknown = sorted(set(header) - fields.keys())
+    if unknown: raise UploadError('Unknown columns: ' + ', '.join(unknown))
+    missing = [name for name, field in fields.items() if field['required'] and name not in header]
+    if missing: raise UploadError('Missing required columns: ' + ', '.join(missing))
     result = []
     for number, cells in enumerate(rows, 2):
         if number > MAX_ROWS + 1: raise UploadError('Too many rows (maximum 10,000)')

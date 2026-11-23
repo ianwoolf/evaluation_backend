@@ -218,19 +218,19 @@ def get_experiment(ident: str, x_project_id: str = Header(min_length=1), service
     return public(service.storage.get('experiments', x_project_id, ident))
 
 
-@router.get('/reports/{ident}')
-@observed('report.read', project_id='x_project_id', run_id='ident')
-def report(ident: str, x_project_id: str = Header(min_length=1), offset: int = Query(0, ge=0, le=9900),
+@router.get('/reports/{experiment_id}')
+@observed('report.read', project_id='x_project_id', run_id='experiment_id')
+def report(experiment_id: str, x_project_id: str = Header(min_length=1), offset: int = Query(0, ge=0, le=9900),
            limit: int = Query(100, ge=1, le=100), service=Depends(get_service), summary_only: bool = False):
     """Read by experiment/evaluation ID, not Kubernetes Job name. Results may be partial."""
-    experiment = public(service.storage.get('experiments', x_project_id, ident))
+    experiment = public(service.storage.get('experiments', x_project_id, experiment_id))
     try:
-        context = service.storage.get('run-contexts', x_project_id, ident)
+        context = service.storage.get('run-contexts', x_project_id, experiment_id)
     except NotFound:
         context = None
-    rows = service.report_samples(x_project_id, ident)
+    rows = service.report_samples(x_project_id, experiment_id)
     samples = {'items': [], 'total': len(rows)} if summary_only else service.page(
-        'samples', x_project_id, filters={'evaluation_id': ident}, offset=offset, limit=limit)
+        'samples', x_project_id, filters={'evaluation_id': experiment_id}, offset=offset, limit=limit)
     from evaluation_backend.aspects import aspect_results
     from evaluation_backend.guardrail_report import guardrail_report
     from evaluation_backend.guardrail_metrics import latency_summary
@@ -238,7 +238,7 @@ def report(ident: str, x_project_id: str = Header(min_length=1), offset: int = Q
     sample_latencies = []
     datasets = service.dataset_summary(experiment, context, rows, latencies=None if guardrail else sample_latencies)
     latency = guardrail['overall']['latency'] if guardrail else latency_summary(sample_latencies)
-    return {**guardrail, **aspect_results(context, rows), 'evaluation_id': ident, 'status': experiment['status'], 'experiment': experiment,
+    return {**guardrail, **aspect_results(context, rows), 'evaluation_id': experiment_id, 'status': experiment['status'], 'experiment': experiment,
             'datasets': datasets, 'latency': latency,
             'results': samples['items'], 'total': samples['total'], 'offset': offset, 'limit': limit,
             'partial': experiment['status'] == 'RUNNING',

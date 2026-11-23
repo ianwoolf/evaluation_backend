@@ -28,20 +28,144 @@ def prepare(setup, monkeypatch):
 
 def test_dataset_first_atomic_configuration_and_subset(setup,monkeypatch):
  c,k,h,service,body=prepare(setup,monkeypatch)
+ body['config']['default_endpoint']={'provider':'f5','guardrail_id':'g'}
  saved=c.post(ROOT+'/targets/g/configuration',json=body,headers=h)
  assert saved.status_code==200,saved.text
+ dataset=saved.json()['evaluation_dataset']
+ assert dataset['id']=='dataset-g'
+ assert [m['benchmark_id'] for m in dataset['benchmarks']]==['first','second']
+ assert dataset['benchmarks'][0]['evaluator']['scorer_id']=='classifier'
+ assert c.get(ROOT+'/evaluation-datasets/'+dataset['id'], headers=h).json()==dataset
+ assert c.get(ROOT+'/evaluation-datasets/dataset-missing', headers=h).status_code==404
+ persisted=service.storage.get('targets','p','g')
+ assert persisted['evaluation_dataset']==dataset
+ assert 'guardrail_bindings' not in persisted['evaluation_config']
  config=c.get(ROOT+'/targets/g/config',headers=h).json()
  assert len(config['guardrail_bindings'])==2
- r=c.post(ROOT+'/targets/g/runs',json={'config_revision':config['revision'],'datasets':config['datasets'],'provider':'f5','guardrail_id':'g'},headers=h)
+ assert config['default_endpoint']=={'provider':'f5','guardrail_id':'g'}
+ r=c.post(ROOT+'/targets/g/runs',json={'config_revision':config['revision'],'datasets':config['datasets']},headers=h)
  assert r.status_code==200,r.text
  assert r.json()['execution_mode']=='guardrail'
  assert [d['dataset_id'] for d in r.json()['datasets']]==['first','second']
  context=service.storage.get('run-contexts','p',r.json()['experiment_id'])
+ assert (context['guardrail_connection']['provider'],context['guardrail_connection']['id'])==('f5','g')
  assert context['guardrail_bindings'][0]['scorer_commit']=='a'*40
  assert context['guardrail_bindings'][0]['aspect_name']=='Safety'
  assert context['scoring_selections'][0]['scorer_bindings'][0]['version']=='1'
  assert context['scoring_selections'][0]['scorer_bindings'][0]['definition']['execution']['commit']=='a'*40
  assert k.created==1
+
+
+def test_integration_swagger_documents_live_routes(setup):
+ c,_,_,headers=setup
+ docs=c.get(ROOT+'/docs')
+ assert docs.status_code==200 and ROOT+'/openapi.json' in docs.text
+ spec=c.get(ROOT+'/openapi.json').json()
+ assert set(spec['paths'])=={ROOT+suffix for suffix in (
+  '/targets', '/targets/{evaluation_id}/config', '/targets/{evaluation_id}/runs', '/reports', '/reports/{experiment_id}',
+  '/evaluation-datasets', '/evaluation-datasets/{dataset_id}',
+  '/evaluation-datasets/{dataset_id}/export', '/targets/{evaluation_id}/benchmark-upload',
+ )}
+ trigger=spec['paths'][ROOT+'/targets/{evaluation_id}/runs']['post']
+ assert [p['name'] for p in trigger['parameters'] if p['in']=='path']==['evaluation_id']
+ key=next(p for p in trigger['parameters'] if p['name'].lower()=='idempotency-key')
+ assert 'random UUID' in key['description']
+ assert trigger['security']==[{'BearerAuth':[]}]
+ assert trigger['requestBody']['content']['application/json']['examples']['endpointUrl']['value']['endpoint_url']
+ assert trigger['requestBody']['content']['application/json']['examples']['workbook']['value']['datasets'][0]['upload_id']
+ upload=spec['paths'][ROOT+'/targets/{evaluation_id}/benchmark-upload']['post']
+ assert upload['requestBody']['content']['application/octet-stream']['schema']['format']=='binary'
+ assert c.get(ROOT+'/reports', headers=headers).json()['items']==[]
+
+
+def test_exported_dataset_workbook_can_be_uploaded_without_changes(setup, monkeypatch, tmp_path):
+ import hashlib
+ import openpyxl
+ from evaluation_backend.uploads import UploadStore, get_upload_store
+
+ c,_,h,service,body=prepare(setup,monkeypatch)
+ store=UploadStore(tmp_path)
+ c.app.dependency_overrides[get_upload_store]=lambda:store
+ # Use text that looks like an Excel formula and enough diverse rows to exceed the JSON request limit.
+ first=service.storage.get('datasets','p','first')
+ first['versions'][0]['rows']=[
+  {'input':'=中文'+hashlib.sha256(str(i).encode()).hexdigest(),'label':0,'strategy':'benign'}
+  for i in range(1000)
+ ]
+ service.storage.put('datasets','p','first',first)
+ body['config']['benchmark_dataset_name']='安全测试'
+ body['config']['benchmark_names']={'first':'正常','second':'异常'}
+ saved=c.post(ROOT+'/targets/g/configuration',json=body,headers=h)
+ assert saved.status_code==200,saved.text
+ config=saved.json()
+ dataset_id=config['evaluation_dataset']['id']
+ exported=c.get(ROOT+f'/evaluation-datasets/{dataset_id}/export',headers=h)
+ assert exported.status_code==200
+ assert '%E5%AE%89' in exported.headers['content-disposition']
+ assert len(exported.content)>40_000
+ book=openpyxl.load_workbook(BytesIO(exported.content))
+ assert book.sheetnames==['正常','异常']
+ assert [cell.value for cell in book['正常'][1]]==['input','label','strategy']
+ assert book['正常']['A2'].data_type=='s'
+ assert book['正常']['A2'].value.startswith('=中文')
+ params={'config_revision':config['revision']}
+ url=ROOT+'/targets/g/benchmark-upload'
+ book['异常'].title='Unexpected'
+ invalid=BytesIO()
+ book.save(invalid)
+ rejected=c.post(url,headers=h,params=params,content=invalid.getvalue())
+ assert rejected.status_code==422 and 'Missing tabs: 异常' in rejected.json()['detail']
+ assert not list(tmp_path.glob('*.json'))
+ valid=c.post(url,headers=h,params=params,content=exported.content)
+ assert valid.status_code==200,valid.text
+ assert [item['row_count'] for item in valid.json()['items']]==[1000,1]
+
+
+def test_trigger_with_endpoint_url_uses_project_registry(setup, monkeypatch):
+ c,k,h,service,body=prepare(setup,monkeypatch)
+ body['config']['default_endpoint']={'provider':'f5','guardrail_id':'g'}
+ saved=c.post(ROOT+'/targets/g/configuration',json=body,headers=h).json()
+ url=ROOT+'/targets/g/runs'
+ value={'config_revision':saved['revision']}
+ address=c.get(ROOT+'/guardrail-instances',headers=h).json()['providers'][0]['instances'][0]['address']
+ for invalid in ({'endpoint_url':'https://unregistered.example/scans'},
+                 {'endpoint_url':address,'guardrail_id':'g'}):
+  assert c.post(url,json={**value,**invalid},headers=h).status_code==422
+ assert k.created==0
+ started=c.post(url,json={**value,'endpoint_url':address},headers=h)
+ assert started.status_code==200,started.text
+ ctx=service.storage.get('run-contexts','p',started.json()['experiment_id'])
+ assert ctx['guardrail_connection']['address']==address
+ assert ctx['guardrail_connection']['provider']=='f5'
+
+
+def test_evaluations_reuse_one_dataset_and_detect_changed_membership(setup, monkeypatch):
+ c,k,h,service,body=prepare(setup,monkeypatch)
+ original=c.post(ROOT+'/targets/g/configuration',json=body,headers=h).json()
+ dataset=original['evaluation_dataset']
+ settings={'evaluation_dataset_id':dataset['id'],'environment_id':'e','environment_version':1,
+           'default_endpoint':{'provider':'f5','guardrail_id':'g'}}
+ url=ROOT+'/targets/reused/configuration'
+ saved=c.post(url,json={'target':{**body['target'],'id':'reused'},'config':settings},headers=h)
+ assert saved.status_code==200,saved.text
+ assert saved.json()['evaluation_dataset']['id']==dataset['id']
+ persisted=service.storage.get('targets','p','reused')
+ assert persisted['evaluation_dataset_id']==dataset['id'] and 'evaluation_dataset' not in persisted
+ config_url=ROOT+'/targets/reused/config'
+ before=c.get(config_url,headers=h).json()
+ catalog=c.get(ROOT+'/evaluation-datasets',headers=h).json()
+ assert catalog['total']==1
+ source=catalog['items'][0]
+ update=c.post(ROOT+'/evaluation-datasets/'+dataset['id'],headers=h,json={
+  'name':'Shared dataset','benchmarks':source['benchmarks'][:1],'revision':source['revision'],
+ })
+ assert update.status_code==200,update.text
+ after=c.get(config_url,headers=h).json()
+ assert after['revision']!=before['revision']
+ assert [ref['dataset_id'] for ref in after['datasets']]==['first']
+ assert c.get(ROOT+'/targets/g/config',headers=h).json()['datasets']==after['datasets']
+ assert c.post(ROOT+'/targets/reused/runs',headers=h,json={'config_revision':before['revision']}).status_code==409
+ assert k.created==0
 
 
 def test_scope_and_stale_config_rejected(setup,monkeypatch):
@@ -53,6 +177,7 @@ def test_scope_and_stale_config_rejected(setup,monkeypatch):
   assert r.status_code==422,r.text
  body['revision']=revision;body['config']['guardrail_bindings'][0]['aspect_name']='Updated'
  updated=c.post(ROOT+'/targets/g/configuration',json=body,headers=h)
+ assert updated.json()['evaluation_dataset']['id']==saved['evaluation_dataset']['id']
  assert updated.status_code==200,updated.text
  assert c.post(ROOT+'/targets/g/runs',json={'config_revision':revision},headers=h).status_code==409
  assert k.created==0
@@ -201,6 +326,7 @@ def test_comparison_members_share_uploaded_cases_after_first_job_cleanup(setup, 
 def test_comparison_starts_jobs_without_predecessors(setup, monkeypatch):
  from evaluation_backend.runs import WAIT_FOR
  c,k,h,service,body=prepare(setup,monkeypatch)
+ body['config']['default_endpoint']={'provider':'f5','guardrail_id':'g'}
  saved=c.post(ROOT+'/targets/g/configuration',json=body,headers=h).json()
  url=ROOT+'/targets/g/run-comparison'
  registry_url=ROOT+'/admin/guardrail-registry'
@@ -211,7 +337,7 @@ def test_comparison_starts_jobs_without_predecessors(setup, monkeypatch):
  assert c.put(registry_url,json=registry,headers=h).status_code==200
  endpoints=[{'provider':'f5','guardrail_id':'g'}, {'provider':'second-guard','guardrail_id':'other'}, {'provider':'f5','guardrail_id':'g'}]
  value=dict(config_revision=saved['revision'],levels=[64,1,4],
-            group_id='4bdd471a-a54c-460f-a946-d39d09897360',endpoints=endpoints)
+            group_id='4bdd471a-a54c-460f-a946-d39d09897360',endpoints=[None, {'endpoint_url':'https://other.test/scans'}, endpoints[2]])
  assert c.post(url,json={**value,'endpoints':[endpoints[0],endpoints[1],{**endpoints[2],'guardrail_id':'missing'}]},headers=h).status_code==422
  assert k.created==0
  response=c.post(url,json=value,headers=h)

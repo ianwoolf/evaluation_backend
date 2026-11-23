@@ -1,6 +1,51 @@
 from test_runs import setup
 
 
+def test_benchmark_workbook_upload_maps_tabs_by_name_and_validates_before_storing(setup, tmp_path):
+    import io
+    import openpyxl
+    from evaluation_backend.storage.service import get_service
+    from evaluation_backend.uploads import UploadStore, get_upload_store
+    from test_uploads import SCHEMA
+
+    client, _, _, headers = setup
+    service = client.app.dependency_overrides[get_service]()
+    service.storage.put('datasets', 'p', 'd2', {'versions': [SCHEMA]})
+    store = UploadStore(tmp_path)
+    client.app.dependency_overrides[get_upload_store] = lambda: store
+    base = '/api/v1/evaluations/targets/g'
+    refs = [{'dataset_id': ident, 'dataset_version': 1} for ident in ('d', 'd2')]
+    saved = client.post(f'{base}/config', headers=headers, json={
+        **refs[0], 'datasets': refs, 'benchmark_names': {'d': '安全', 'd2': 'Unsafe'},
+        'environment_id': 'e', 'environment_version': 1, 'scorer_ids': ['mock-score'],
+    })
+    assert saved.status_code == 200, saved.text
+    config = client.get(f'{base}/config', headers=headers).json()
+    assert [b['name'] for b in config['benchmarks']] == ['安全', 'Unsafe']
+
+    workbook = openpyxl.Workbook()
+    workbook.active.title = 'Unsafe'
+    workbook.create_sheet('安全')
+    for sheet in workbook.worksheets:
+        sheet.append(['messages', 'has_issue'])
+        sheet.append(['[{"role":"user","content":"中文"}]', sheet.title == 'Unsafe'])
+
+    def upload():
+        stream = io.BytesIO()
+        workbook.save(stream)
+        return client.post(f'{base}/benchmark-upload', headers=headers,
+                           params={'config_revision': config['revision']}, content=stream.getvalue())
+
+    workbook['Unsafe']['B2'] = '=1'
+    invalid = upload()
+    assert invalid.status_code == 422 and 'Unsafe' in invalid.json()['detail']
+    assert not list(tmp_path.glob('*.json'))
+    workbook['Unsafe']['B2'] = True
+    valid = upload()
+    assert valid.status_code == 200, valid.text
+    assert [(item['dataset_id'], item['row_count']) for item in valid.json()['items']] == [('d', 1), ('d2', 1)]
+
+
 def test_config_persistence_trigger_optional_name_and_pinning(setup):
     c,k,b,h=setup
     path='/api/v1/evaluations/targets/g/config'

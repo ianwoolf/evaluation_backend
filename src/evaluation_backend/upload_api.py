@@ -1,13 +1,87 @@
 """Upload validation and run-scoped input retrieval; raw files never enter ES."""
 from fastapi import APIRouter,Depends,Header,Request,HTTPException,Query
 from fastapi.encoders import jsonable_encoder
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response
 from starlette.concurrency import run_in_threadpool
 from evaluation_backend.runs import authorize
 from evaluation_backend.storage.service import get_service
-from evaluation_backend.uploads import get_upload_store,parse_upload,parse_dataset_xlsx,UploadError,MAX_BYTES
+from evaluation_backend.uploads import get_upload_store,parse_upload,parse_dataset_xlsx,parse_benchmark_workbook,export_benchmark_workbook,UploadError,MAX_BYTES
 
 router=APIRouter(prefix='/api/v1/evaluations',dependencies=[Depends(authorize)])
+XLSX_MEDIA_TYPE = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
+
+@router.get('/evaluation-datasets/{dataset_id}/export', response_class=Response, responses={
+    200: {'description': 'Excel workbook', 'content': {XLSX_MEDIA_TYPE: {'schema': {'type': 'string', 'format': 'binary'}}}},
+})
+def export_evaluation_dataset(dataset_id: str, x_project_id: str = Header(min_length=1), service=Depends(get_service)):
+    """Export the published cases of each benchmark in the reusable dataset."""
+    from urllib.parse import quote
+    from evaluation_backend.target_configs import configured_benchmarks, read_evaluation_dataset, runtime_config
+
+    dataset = read_evaluation_dataset(dataset_id, x_project_id, service)
+    config = runtime_config({'evaluation_config': {}, 'evaluation_dataset': dataset})
+    schemas = [service.dataset_version(x_project_id, ref['dataset_id'], ref['dataset_version'])
+               for ref in config['datasets']]
+    try:
+        data = export_benchmark_workbook(configured_benchmarks(config, schemas), schemas)
+    except (UploadError, ValueError) as error:
+        raise HTTPException(422, str(error) if isinstance(error, UploadError) else 'Dataset contains a cell Excel cannot represent') from None
+    name = dataset['name'].replace('/', '_').replace('\\', '_').replace('\r', '').replace('\n', '')
+    return Response(data, media_type=XLSX_MEDIA_TYPE,
+                    headers={'Content-Disposition': f"attachment; filename=dataset.xlsx; filename*=UTF-8''{quote(name + '.xlsx', safe='')}",
+                             'Cache-Control': 'no-store'})
+
+
+@router.post('/targets/{evaluation_id}/benchmark-upload', openapi_extra={
+    'requestBody': {'required': True, 'content': {
+        'application/octet-stream': {'schema': {'type': 'string', 'format': 'binary'}},
+    }},
+})
+async def benchmark_upload(evaluation_id:str, request:Request, config_revision:str=Query(min_length=1,max_length=128),
+                           x_project_id:str=Header(min_length=1), service=Depends(get_service), store=Depends(get_upload_store)):
+    data = bytearray()
+    async for chunk in request.stream():
+        data.extend(chunk)
+        if len(data) > MAX_BYTES:
+            raise HTTPException(413, 'Upload exceeds 8 MB')
+    return await run_in_threadpool(validate_and_store_workbook, bytes(data), evaluation_id, config_revision,
+                                   x_project_id, service, store)
+
+
+def validate_and_store_workbook(data, target_id, revision, project, service, store):
+    from evaluation_backend.target_configs import configured_datasets, configured_benchmarks, load_config
+    from evaluation_backend.guardrail_runs import validate_uploaded_rows
+
+    config = load_config(service, project, target_id)
+    if config['_revision'] != revision:
+        raise HTTPException(409, 'Evaluation configuration changed; reload before uploading')
+    refs = configured_datasets(config)
+    schemas = [service.dataset_version(project, ref['dataset_id'], ref['dataset_version']) for ref in refs]
+    benchmarks = configured_benchmarks(config, schemas)
+    bindings = {(b['dataset_id'], b['dataset_version']): b for b in config.get('guardrail_bindings') or []}
+    try:
+        parsed = parse_benchmark_workbook(data, benchmarks, schemas)
+        if config.get('execution_mode') == 'guardrail':
+            for ref, schema, rows in zip(benchmarks, schemas, parsed):
+                binding = bindings.get((ref['dataset_id'], ref['dataset_version'])) or schema.get('guardrail')
+                if binding is None:
+                    raise HTTPException(422, f'Tab "{ref["name"]}": configure an evaluator and label mapping')
+                try:
+                    validate_uploaded_rows({**schema, 'rows': rows}, binding)
+                except UploadError as error:
+                    raise UploadError(f'Tab "{ref["name"]}": {error}') from None
+    except UploadError as error:
+        raise HTTPException(422, str(error)) from None
+
+    items = []
+    try:
+        for ref, schema, rows in zip(refs, schemas, parsed):
+            items.append(store.create(project, ref['dataset_id'], ref['dataset_version'], schema, rows))
+    except Exception:
+        for item in items:
+            store.delete(project, item['id'])
+        raise
+    return {'items': items}
 
 
 @router.post('/datasets/actions/parse-xlsx')

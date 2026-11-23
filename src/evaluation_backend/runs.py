@@ -444,6 +444,7 @@ def start_run(request, x_project_id, idempotency_key, cluster, service, *, compa
     return summary(created, cluster, service, x_project_id)
 
 
+@router.get('/reports', dependencies=[Depends(authorize)])
 @router.get('/runs', dependencies=[Depends(authorize)])
 def list_runs(x_project_id: str = Header(min_length=1), cluster=Depends(kube), service=Depends(get_service)):
     jobs = cluster.call('GET', cluster.jobs, params={'labelSelector': 'app=evaluation-worker,project=' + project_label(x_project_id)})

@@ -79,6 +79,24 @@ def registry(service=None, project=None):
     return stored_registry(service, project)[0]
 
 
+def resolve_url(address, service, project, *, provider=None, preferred=None):
+    address = address.strip()
+    matches = [
+        {'provider': item.id, 'guardrail_id': endpoint.id}
+        for item in registry(service, project).providers
+        if provider is None or item.id == provider
+        for endpoint in item.instances
+        if endpoint.enabled and endpoint.address == address
+    ]
+    if len(matches) == 1:
+        return matches[0]
+    if preferred in matches:
+        return preferred
+    if matches:
+        raise HTTPException(422, 'Endpoint URL matches multiple entries; specify its provider or registered endpoint ID')
+    raise HTTPException(422, 'Endpoint URL must match an enabled Guardrail endpoint in this project')
+
+
 def resolve(target, service=None, project=None):
     value=registry(service, project)
     for provider in value.providers:
