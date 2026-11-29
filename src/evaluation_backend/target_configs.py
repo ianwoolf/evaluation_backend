@@ -450,7 +450,10 @@ def save_configuration(ident:str, value:EvaluationConfiguration, x_project_id:st
     environment = selection(x_project_id, ident, config_value, service, target=value.target.model_dump())
     config = {**config_value.model_dump(exclude={'revision'}), 'model_id':environment['modelId'], 'updated_at':now()}
     config['datasets'] = configured_datasets(config)
-    record = {**value.target.model_dump(), 'version':(current['version']+1 if current else 1), 'evaluation_config':config}
+    from evaluation_backend.targets import Target as TargetDefinition, target_versions, published_versions
+    identity = TargetDefinition.model_validate({k:current[k] for k in TargetDefinition.model_fields if k in current}).model_dump(mode='json') if current else value.target.model_dump(mode='json')
+    record = {**identity, 'evaluation_config': config}
+    record['versions'] = target_versions(current) if current else published_versions(None, record)
     if dataset_id is not None:
         try:
             service.storage.get('evaluation-datasets', x_project_id, dataset_id)

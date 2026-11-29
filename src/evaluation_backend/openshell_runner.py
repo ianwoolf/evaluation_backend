@@ -16,7 +16,11 @@ ENV_KEYS = ('EXPERIMENT_ID', 'EVAL_TARGET_MODE', 'EVAL_SCORER_MODE', 'DATASET_ID
             'EVAL_PLATFORM', 'EVAL_CONCURRENCY', 'EVAL_TARGET_URL', 'EVAL_TARGET_TOKEN', 'EVAL_MODEL_ID',
             'EVAL_MODEL_RESOLVER_URL', 'EVAL_MODEL_RESOLVER_TOKEN', 'EVAL_LLM_PROXY_ENABLED',
             'EVAL_TARGET_SNAPSHOT', 'EVAL_CONTENT_POLICY', 'EVAL_RUN_INPUT_ID', 'EVAL_STORAGE_API_URL', 'EVAL_STORAGE_TOKEN', 'EVAL_PROJECT_ID', 'EVAL_DATASET_VERSION',
-            'EVAL_COLLECTOR_EXPORTER', 'EVAL_ES_URL', 'EVAL_ES_API_KEY', 'EVAL_ES_CA_FILE', 'EVAL_ES_PREFIX', 'EVAL_MODEL_ADAPTER')
+            'EVAL_COLLECTOR_EXPORTER', 'EVAL_ES_URL', 'EVAL_ES_API_KEY', 'EVAL_ES_CA_FILE', 'EVAL_ES_PREFIX', 'EVAL_MODEL_ADAPTER',
+            'EVAL_AGENT_PROTOCOL', 'EVAL_WORKLOAD', 'EVAL_SCORING_ENABLED', 'EVAL_JUDGE_MODEL_IDS',
+            'EVAL_ENVIRONMENT_SNAPSHOT', 'EVAL_STORAGE_BACKEND', 'EVAL_ES_USERNAME', 'EVAL_ES_PASSWORD',
+            'EVAL_ES_VERIFY_SSL', 'EVAL_ES_RECORDS_INDEX', 'EVAL_ES_SAMPLES_INDEX', 'EVAL_ES_TRACES_INDEX',
+            'EVAL_GUARDRAIL_ID', 'EVAL_GUARDRAIL_TOKEN', 'EVAL_GUARDRAIL_TOKEN_FILE')
 
 
 class OpenShellRunner:
@@ -40,7 +44,7 @@ class OpenShellRunner:
     @observed('openshell.command')
     def command(self, args, timeout):
         # Do not inherit host provider tokens for CLI auto-discovery.
-        clean = {k: v for k, v in os.environ.items() if k in {'PATH', 'HOME', 'USER', 'LOGNAME', 'LANG', 'XDG_CONFIG_HOME', 'SSL_CERT_FILE', 'SSL_CERT_DIR'}}
+        clean = {k: v for k, v in os.environ.items() if k in {'PATH', 'HOME', 'USER', 'LOGNAME', 'LANG', 'XDG_CONFIG_HOME', 'SSL_CERT_FILE', 'SSL_CERT_DIR', 'OPENSHELL_CONFIG_DIR'}}
         result = self.call([self.env.get('EVAL_OPENSHELL_BIN', 'openshell'), '--gateway', self.gateway, *args],
                            text=True, capture_output=True, timeout=timeout, env=clean)
         if result.returncode:
@@ -50,7 +54,7 @@ class OpenShellRunner:
     @observed('openshell.execute')
     def run(self):
         from evaluation_backend.telemetry import prepare_experiment
-        experiment_id = prepare_experiment(self.env, fresh=True)
+        experiment_id = prepare_experiment(self.env, fresh=not self.env.get('EVAL_RUN_INPUT_ID'))
         settings = Settings.from_env(self.env)
         name = 'eval-' + uuid.uuid4().hex[:14]
         print(json.dumps({'sandbox': name, 'gateway': self.gateway, 'experiment_id': experiment_id, 'status': 'CREATING'}), flush=True)
@@ -63,14 +67,20 @@ class OpenShellRunner:
                 payload['DATASET_VERSION'] = settings.dataset_version.isoformat()
                 json.dump(payload, stream)
             try:
+                resources = []
+                for key, flag in [('EVAL_OPENSHELL_CPU', '--cpu'), ('EVAL_OPENSHELL_MEMORY', '--memory')]:
+                    if value := self.env.get(key):
+                        resources.extend([flag, value])
                 self.command(['sandbox', 'create', '--name', name, '--from', self.image,
-                              '--policy', self.policy, '--label', 'evaluation.backend/owner=evaluation-backend', '--label', 'experiment_id=' + experiment_id,
+                              '--policy', self.policy, *resources, '--label', 'evaluation.backend/owner=evaluation-backend', '--label', 'experiment_id=' + experiment_id,
                               '--detach', '--',
                               'python', '-c', f'import time; time.sleep({self.timeout + 120})'], 120)
                 created = True
                 self.command(['sandbox', 'upload', name, str(path), '/tmp/worker-env.json'], 120)
-                result = self.command(['sandbox', 'exec', '-n', name, '--', 'python', '-m',
-                                       'evaluation_backend.worker', '--env-file', '/tmp/worker-env.json'], self.timeout)
+                storage_job = bool(self.env.get('EVAL_RUN_INPUT_ID'))
+                workload = (['evaluation_backend.sandbox_entrypoint', '/tmp/worker-env.json'] if storage_job else
+                            ['evaluation_backend.worker', '--env-file', '/tmp/worker-env.json'])
+                result = self.command(['sandbox', 'exec', '-n', name, '--', 'python', '-m', *workload], self.timeout)
                 print(result.stdout, end='')
                 success = True
             finally:

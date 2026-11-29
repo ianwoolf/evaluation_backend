@@ -2,6 +2,9 @@
 
 API 接入示例见 [Evaluation API 接入指南](docs/evaluation-api-integration.md)，包含配置查询、触发、endpoint 覆盖和报告读取。
 
+Codex + GLM Agent 的搭建、配置、独立调试及故障排查见 [Codex Agent 操作手册](docs/codex-agent.md)；Target 版本及生命周期见 [Target runtime](docs/target-runtime.md)。
+
+
 ## 部署入口：Kubernetes / Docker Compose
 
 两种方式独立部署，配置和数据不自动共享：

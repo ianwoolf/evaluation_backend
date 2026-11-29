@@ -1,0 +1,49 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: evaluation-agent-demo
+  namespace: evaluation
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: evaluation-agent-demo
+  template:
+    metadata:
+      labels:
+        app: evaluation-agent-demo
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+      - name: demo
+        image: evaluation-worker:agent-demo-local
+        imagePullPolicy: Never
+        command: [python, -m, uvicorn, evaluation_backend.agent_demo:app, --host, 0.0.0.0, --port, '8003']
+        ports:
+        - containerPort: 8003
+        readinessProbe:
+          httpGet: {path: /health, port: 8003}
+        resources:
+          requests: {cpu: 50m, memory: 64Mi}
+          limits: {cpu: 500m, memory: 256Mi}
+        securityContext:
+          allowPrivilegeEscalation: false
+          readOnlyRootFilesystem: true
+          capabilities: {drop: [ALL]}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: evaluation-agent-demo
+  namespace: evaluation
+spec:
+  selector:
+    app: evaluation-agent-demo
+  ports:
+  - port: 8003
+    targetPort: 8003

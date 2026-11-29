@@ -75,6 +75,41 @@ def build_job(dataset_id, model_id, scorer_ids, *, namespace='evaluation', image
 
 
 
+def configure_openshell(job, *, guardrail=False):
+    """Use the Kubernetes Job as a control process for an existing Gateway."""
+    image = os.environ.get('EVAL_OPENSHELL_RUNNER_IMAGE')
+    gateway = os.environ.get('EVAL_OPENSHELL_K8S_GATEWAY')
+    if not image or not gateway:
+        raise ValueError('OpenShell runner image and registered gateway are required')
+    pod = job['spec']['template']['spec']
+    runner = pod['containers'][0]
+    sandbox_image, runner['image'] = runner['image'], image
+    runner['command'] = ['python', '-m', 'evaluation_backend.openshell_runner']
+    settings = {
+        'EVAL_WORKER_IMAGE': sandbox_image,
+        'EVAL_RUNNER_MODE': 'k8s',
+        'EVAL_OPENSHELL_K8S_GATEWAY': gateway,
+        'EVAL_OPENSHELL_POLICY': '/etc/eval-openshell/policy/policy.yaml',
+        'XDG_CONFIG_HOME': '/etc/eval-openshell/client',
+        'EVAL_WORKLOAD': 'guardrail' if guardrail else 'standard',
+        'EVAL_OPENSHELL_CPU': runner['resources']['limits']['cpu'],
+        'EVAL_OPENSHELL_MEMORY': runner['resources']['limits']['memory'],
+    }
+    runner['env'].extend({'name': key, 'value': val} for key, val in settings.items())
+    runner['volumeMounts'].extend([
+        {'name': 'openshell-client', 'mountPath': '/etc/eval-openshell/client', 'readOnly': True},
+        {'name': 'openshell-policy', 'mountPath': '/etc/eval-openshell/policy', 'readOnly': True},
+    ])
+    pod['volumes'].extend([
+        {'name': 'openshell-client', 'secret': {'secretName': 'evaluation-openshell-client', 'defaultMode': 0o440,
+            'items': [{'key': name, 'path': 'openshell/gateways/' + gateway + '/' + path}
+                      for name, path in [('metadata.json', 'metadata.json'), ('ca.crt', 'mtls/ca.crt'),
+                                         ('tls.crt', 'mtls/tls.crt'), ('tls.key', 'mtls/tls.key')]]}},
+        {'name': 'openshell-policy', 'configMap': {'name': 'evaluation-openshell-policy'}},
+    ])
+    return job
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--dataset-id', required=True)

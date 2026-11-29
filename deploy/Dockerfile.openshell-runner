@@ -1,0 +1,5 @@
+ARG WORKER_IMAGE=evaluation-worker:agent-demo-local
+FROM ${WORKER_IMAGE}
+# Supply the release-pinned Linux CLI for the control pod architecture.
+COPY --chmod=0555 openshell /usr/local/bin/openshell
+ENTRYPOINT ["python", "-m", "evaluation_backend.openshell_runner"]

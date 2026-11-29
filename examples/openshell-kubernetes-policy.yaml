@@ -1,0 +1,23 @@
+version: 1
+process:
+  run_as_user: '10001'
+  run_as_group: '10001'
+filesystem_policy:
+  include_workdir: true
+  read_only: [/bin, /usr, /lib, /lib64, /proc, /dev/urandom, /app, /etc, /opt]
+  read_write: [/sandbox, /tmp, /dev/null, /home/worker]
+landlock:
+  compatibility: best_effort
+network_policies:
+  evaluation_services:
+    name: evaluation-services
+    endpoints:
+      - {host: evaluation-api.evaluation.svc.cluster.local, port: 8001}
+      - {host: evaluation-es.evaluation.svc.cluster.local, port: 9200}
+      - {host: evaluation-agent-demo.evaluation.svc.cluster.local, port: 8003}
+      - {host: evaluation-mock-guardrail.evaluation.svc.cluster.local, port: 8002}
+      - {host: 127.0.0.1, port: 18090, allowed_ips: [127.0.0.1/32]}
+      - {host: 127.0.0.1, port: 18091, allowed_ips: [127.0.0.1/32]}
+    binaries:
+      - {path: /usr/local/bin/python3.12}
+      - {path: /usr/local/bin/python}

@@ -183,3 +183,21 @@ def test_caller_cannot_override_persisted_resources(setup):
     b['resources']={'cpu_millicores':1000,'memory_mib':768}
     assert c.post('/api/v1/evaluations/runs',json=b,headers=h).status_code==422
     assert k.created==0
+
+
+def test_agent_job_uses_project_configured_endpoint(setup, monkeypatch):
+    client, cluster, body, headers = setup
+    service = client.app.dependency_overrides[get_service]()
+    service.storage.put('targets', 'p', 'agent', {'id': 'agent', 'name': 'Refund Agent', 'kind': 'AGENT', 'version': 1})
+    body['target_id'] = 'agent'
+    endpoint = '/api/v1/evaluations/runs'
+    monkeypatch.setenv('EVAL_AGENT_TARGETS', '{"other":{"agent":"http://other.test/invoke"}}')
+    assert client.post(endpoint, json=body, headers=headers).status_code == 422
+    assert cluster.created == 0
+    monkeypatch.setenv('EVAL_AGENT_TARGETS', '{"p":{"agent":"http://fixture.test/invoke"}}')
+    response = client.post(endpoint, json=body, headers=headers)
+    assert response.status_code == 200, response.text
+    job = cluster.saved[response.json()['id']]
+    env = {item['name']: item.get('value') for item in job['spec']['template']['spec']['containers'][0]['env']}
+    assert env['EVAL_TARGET_MODE'] == 'agent'
+    assert env['EVAL_TARGET_URL'] == 'http://fixture.test/invoke'

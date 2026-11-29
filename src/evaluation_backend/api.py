@@ -72,6 +72,8 @@ def create_app() -> FastAPI:
     app.include_router(target_configs_router)
     from evaluation_backend.targets import router as targets_router
     app.include_router(targets_router)
+    from evaluation_backend.target_runtime import router as target_runtime_router
+    app.include_router(target_runtime_router)
     from evaluation_backend.guardrail_runs import router as guardrail_router
     app.include_router(guardrail_router)
     from evaluation_backend.swagger import register_evaluation_docs

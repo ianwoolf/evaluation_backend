@@ -281,6 +281,25 @@ def start_run(request, x_project_id, idempotency_key, cluster, service, *, compa
     if request.resources is not None and request.resources != resources:
         raise HTTPException(422, 'Resources must match the stored environment version')
     target = get_target(service, x_project_id, request.target_id)
+    agent_url = None
+    if target['kind'] == 'AGENT':
+        if request.execution_mode != 'legacy':
+            raise HTTPException(422, 'Agent targets require standard execution')
+        endpoints = json.loads(os.getenv('EVAL_AGENT_TARGETS', '{}'))
+        project_endpoints = endpoints.get(x_project_id) if isinstance(endpoints, dict) else None
+        agent_url = stored.get('agent_url') if stored else (
+            project_endpoints.get(request.target_id) if isinstance(project_endpoints, dict) else None
+        )
+        if target.get('agent_config'):
+            from evaluation_backend.target_runtime import managed_endpoint
+            agent_url = managed_endpoint(cluster, x_project_id, target)
+        if not isinstance(agent_url, str):
+            raise HTTPException(422, 'Agent endpoint is not configured for this project and target')
+        from evaluation_backend.agent_target import HttpAgentTarget
+        try:
+            HttpAgentTarget(agent_url)
+        except ValueError as error:
+            raise HTTPException(422, str(error)) from None
     if service.is_archived(x_project_id, 'targets', request.target_id): raise HTTPException(422, 'Evaluation is archived')
     stored_target=service.storage.get('targets',x_project_id,request.target_id)
     if stored_target.get('evaluation_config',{}).get('execution_mode')=='guardrail' and request.execution_mode!='guardrail':
@@ -377,15 +396,20 @@ def start_run(request, x_project_id, idempotency_key, cluster, service, *, compa
     if group_index is not None:
         context['group_index'] = group_index
     context['execution_mode'] = request.execution_mode
+    if agent_url is not None:
+        context['agent_url'] = agent_url
     context['guardrail_bindings'] = guardrail_bindings
     context['scoring_selections'] = dataset_records
     if request.datasets is not None or request.scorer_selection == 'dataset':
         context['datasets'] = dataset_records
     # Do not put caller-supplied rows or arbitrary snapshot data in Kubernetes annotations.
+    runner_runtime = os.getenv('EVAL_RUNNER_RUNTIME', 'direct')
+    context['runner_runtime'] = runner_runtime
     snapshot = {'target': target, 'datasetId': request.dataset_id,
                 'dataset': {k: version[k] for k in ('name', 'version', 'publishedAt', 'fields')},
                 'environmentId': request.environment_id,
-                'environment': {**environment, 'modelId': request.model_id, 'runner': {'id': os.getenv('EVAL_EXECUTION_BACKEND', 'kubernetes'), 'concurrency': concurrency}},
+                'environment': {**environment, 'modelId': request.model_id, 'runner': {
+                    'id': 'openshell' if runner_runtime == 'openshell' else os.getenv('EVAL_EXECUTION_BACKEND', 'kubernetes'), 'concurrency': concurrency}},
                 'scorers': []}
     snapshot['dataset'].update(rows=[], objective='', description='', tags=[], metadata={}, scorerIds=[])
     context['report_snapshot'] = snapshot
@@ -432,6 +456,24 @@ def start_run(request, x_project_id, idempotency_key, cluster, service, *, compa
         container = job['spec']['template']['spec']['containers'][0]
         container['command'] = ['python', '-m', 'evaluation_backend.proxy_entrypoint', '--', 'python', '-m', 'evaluation_backend.guardrail_worker']
         container['env'].append({'name': 'EVAL_LLM_PROXY_ENABLED', 'value': 'false'})
+    elif context.get('agent_url'):
+        env = job['spec']['template']['spec']['containers'][0]['env']
+        next(item for item in env if item['name'] == 'EVAL_TARGET_MODE')['value'] = 'agent'
+        env.extend([
+            {'name': 'EVAL_TARGET_URL', 'value': context['agent_url']},
+            {'name': 'EVAL_AGENT_PROTOCOL', 'value': target.get('protocol') or 'http'},
+            {'name': 'EVAL_AGENT_TIMEOUT_SECONDS', 'value': str(environment.get('timeoutSeconds', 120))},
+        ])
+        from evaluation_backend.agent_credentials import target_secret_env
+        if target.get('agent_config'):
+            from evaluation_backend.target_runtime import AgentConfig, profile
+            runtime_profile = target.get('runtime_profile') or profile(AgentConfig.model_validate(target['agent_config']))
+            env.append({'name': 'EVAL_TARGET_TOKEN', 'valueFrom': {'secretKeyRef': {'name': runtime_profile.get('access_secret', 'codex-agent-token'), 'key': 'token'}}})
+        else:
+            env.extend(target_secret_env(x_project_id, request.target_id))
+    if context.get('runner_runtime', 'direct') == 'openshell':
+        from evaluation_backend.k8s_job import configure_openshell
+        configure_openshell(job, guardrail=request.execution_mode == 'guardrail')
     try:
         created = cluster.call('POST', cluster.jobs, json=job)
     except HTTPException as error:

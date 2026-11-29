@@ -20,7 +20,7 @@ class ScorerConfig(BaseModel):
     model_config = ConfigDict(extra='forbid')
     name: str = Field(min_length=1, max_length=200)
     description: str = Field(default='', max_length=16000)
-    kind: Literal['LLM_JUDGE', 'CODE', 'RULE']
+    kind: Literal['LLM_JUDGE', 'CODE', 'RULE', 'DECISION']
     definition: str = Field(default='', max_length=32000)
     repoUrl: str | None = None
     scriptPath: str | None = None
@@ -34,7 +34,7 @@ class ScorerConfig(BaseModel):
         if self.execution is not None:
             from evaluation_backend.executable_scorers import validate_execution
             self.execution=validate_execution(self.execution)
-            if self.kind != {"rule":"RULE","llm_judge":"LLM_JUDGE","git":"CODE"}[self.execution["engine"]]:raise ValueError("Engine/type mismatch")
+            if self.kind != {"rule":"RULE","llm_judge":"LLM_JUDGE","git":"CODE","decision":"DECISION"}[self.execution["engine"]]:raise ValueError("Engine/type mismatch")
         if self.execution and self.execution['engine'] == 'git':
             if self.repoUrl != self.execution['repo_url'] or self.scriptPath != self.execution['script_path']:
                 raise ValueError('Git source must match execution repository and script')
@@ -114,7 +114,10 @@ def test(value: TestRequest):
     try:score=evaluate_execution(value.config.execution,value.evidence)
     except ValueError as error:raise HTTPException(422,str(error)) from None
     except Exception:raise HTTPException(502,'Scorer execution failed; check runner/API logs') from None
-    return {'source':'real','score':score.value,'passed':score.value>=value.config.threshold,'reason':score.reason,'duration_ms':round((time.perf_counter()-started)*1000), 'engine':value.config.execution['engine']}
+    result = {'source':score.source,'score':score.value,'passed':score.value>=value.config.threshold,'reason':score.reason,'duration_ms':round((time.perf_counter()-started)*1000), 'engine':value.config.execution['engine']}
+    if score.decision is not None:
+        result['decision'] = score.decision
+    return result
 
 
 def verify_git_versions(versions):

@@ -1,0 +1,12 @@
+# Build context: verified Codex Linux vendor/ tree and src/codex_agent.py as agent.py.
+FROM python:3.11-slim-bookworm
+RUN apt-get update && apt-get install -y --no-install-recommends curl ca-certificates jq procps git && rm -rf /var/lib/apt/lists/*
+RUN pip install --no-cache-dir fastapi==0.128.8 uvicorn==0.40.0 jsonschema==4.26.0 \
+    && useradd --uid 10001 --create-home agent
+COPY vendor/ /opt/codex/
+COPY agent.py /app/agent.py
+ENV PATH=/opt/codex/bin:/opt/codex/codex-path:$PATH PYTHONUNBUFFERED=1 CODEX_HOME=/tmp/codex
+WORKDIR /app
+USER 10001
+EXPOSE 8003
+CMD ["python", "-m", "uvicorn", "agent:app", "--host", "0.0.0.0", "--port", "8003"]

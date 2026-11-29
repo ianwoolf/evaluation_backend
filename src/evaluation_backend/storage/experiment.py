@@ -96,7 +96,8 @@ class StoredExperiment:
                 stage, scorer_id = 'target', None
                 event('sample.started', run_id=settings.evaluation_id, sample_id=result['id'])
                 try:
-                    if os.getenv('EVAL_MODEL_ID') == 'none':
+                    agent_mode = os.getenv('EVAL_TARGET_MODE') == 'agent'
+                    if os.getenv('EVAL_MODEL_ID') == 'none' and not agent_mode:
                         result['output'] = deepcopy(value)
                     else:
                         before = time.perf_counter()
@@ -109,18 +110,30 @@ class StoredExperiment:
                             result['modelLatencyMs'] = (time.perf_counter() - before) * 1000
                         if not isinstance(result['output'], dict):
                             raise ValueError('Target must return an object')
-                        result['trace'].append({'name': 'Target', 'kind': 'GUARDRAIL',
+                        result['trace'].append({'name': 'Target', 'kind': 'LLM' if agent_mode else 'GUARDRAIL',
                             'durationMs': result['modelLatencyMs'], 'detail': 'Target completed'})
+                    score_output = result['output']
+                    score_metadata = metadata
+                    if agent_mode:
+                        from evaluation_backend.agent_target import record_identities
+                        record_identities(result['output'], result['id'], result['trace'])
+                        score_output = result['output']['actual_output']
+                        # Runtime evidence takes precedence over similarly named fixture data.
+                        runtime_fields = {'trajectory', 'tools_called', 'retrieval_context', 'final_state', 'components'}
+                        score_metadata = {k: v for k, v in metadata.items() if k not in runtime_fields}
+                        score_metadata.update({k: result['output'].get(k) for k in runtime_fields})
                     for scorer in scorers:
                         stage, scorer_id = 'scorer', scorer.id
                         before = time.perf_counter()
                         with operation('scorer.execute', run_id=settings.evaluation_id, sample_id=result['id'], scorer_id=scorer.id), tracing.span('scorer.evaluate',{'evaluation.scorer_id':scorer.id,'evaluation.sample_id':result['id']}):
-                            score = scorer.evaluate(input=value, output=result['output'], reference=reference, metadata=metadata)
+                            score = scorer.evaluate(input=value, output=score_output, reference=reference, metadata=score_metadata)
                         if not isinstance(score, Score):
                             raise ValueError('Scorer must return Score')
                         result['scores'].append({'scorerId': scorer.id, 'scorerVersion': scorer.version,
-                            'source': 'mock' if scorer.version in ('demo-v1', 'mock-v1') else 'real',
+                            'source': 'mock' if scorer.version in ('demo-v1', 'mock-v1') else score.source,
                             'value': score.value, 'passed': score.value >= scorer.threshold, 'reason': score.reason})
+                        if score.decision is not None:
+                            result['scores'][-1]['decision'] = score.decision
                         result['trace'].append({'name': scorer.id, 'kind': 'SCORER',
                             'durationMs': (time.perf_counter() - before) * 1000, 'detail': score.reason})
                     result['status'] = 'PASS' if all(s['passed'] for s in result['scores']) else 'FAIL'

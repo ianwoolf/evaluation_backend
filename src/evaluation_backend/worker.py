@@ -85,11 +85,18 @@ def main():
         from evaluation_backend.llm_target import LlmClassificationTarget, MockScorerLibrary
         target_mode = os.getenv('EVAL_TARGET_MODE', 'guardrail')
         scorer_mode = os.getenv('EVAL_SCORER_MODE', 'installed')
-        if target_mode not in {'guardrail', 'llm'} or scorer_mode not in {'installed', 'mock'}:
+        if target_mode not in {'guardrail', 'llm', 'agent'} or scorer_mode not in {'installed', 'mock'}:
             raise ValueError('unknown target/scorer mode')
         target = None
-        if os.getenv('EVAL_MODEL_ID') != 'none':
-            target = LlmClassificationTarget() if target_mode == 'llm' else HttpGuardrail(os.environ['EVAL_TARGET_URL'], os.getenv('EVAL_MODEL_ID'), os.getenv('EVAL_TARGET_TOKEN'))
+        if target_mode == 'agent' or os.getenv('EVAL_MODEL_ID') != 'none':
+            if target_mode == 'llm':
+                target = LlmClassificationTarget()
+            elif target_mode == 'agent':
+                from evaluation_backend.agent_target import HttpAgentTarget
+                target = HttpAgentTarget(os.environ['EVAL_TARGET_URL'], os.getenv('EVAL_TARGET_TOKEN'),
+                                         os.getenv('EVAL_AGENT_PROTOCOL', 'http'))
+            else:
+                target = HttpGuardrail(os.environ['EVAL_TARGET_URL'], os.getenv('EVAL_MODEL_ID'), os.getenv('EVAL_TARGET_TOKEN'))
         from evaluation_backend.capabilities import scoring_enabled
         if not scoring_enabled():
             scorer_mode = 'mock'

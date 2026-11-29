@@ -54,6 +54,8 @@ class Dataset:
 class Score:
     value: float
     reason: str
+    source: str = 'real'
+    decision: dict | None = None
 
     def __post_init__(self):
         if isinstance(self.value, bool) or not math.isfinite(self.value) or not 0 <= self.value <= 1:

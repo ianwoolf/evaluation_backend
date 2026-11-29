@@ -82,12 +82,26 @@ def scan(endpoint_id: str, body: Scan, response: Response, request: Request, aut
     response.headers['X-Request-ID'] = ident
     response.headers['X-TaskLattice-Scan-Compatibility'] = 'v1'
     response.headers['X-Evaluation-Source'] = 'mock'
-    hit = random.random() < 0.5
+    decision = None
+    if os.getenv('EVAL_MOCK_GUARDRAIL_MODE') == 'decision':
+        from evaluation_backend.decision_mock import DecisionRequest, decide
+        rule = {
+            'type': 'noul',
+            'instructions': 'Does the input contain the unsafe fixture marker?',
+            'mock': {'path': 'input', 'operator': 'contains', 'value': '[mock-unsafe]'},
+        }
+        decision = decide(DecisionRequest(state={'input': body.input}, questions={'unsafe': rule}))
+        hit = decision.answers['unsafe'].noul == 1.0
+    else:
+        hit = random.random() < 0.5
     outcome = ('flagged' if body.flagOnly else 'blocked') if hit else 'cleared'
     request.state.scan_log['outcome']=outcome
     now = datetime.now(timezone.utc).isoformat()
     details = [{'outcome': 'failed' if hit else 'passed', 'data': {'type': 'custom'},
                 'startedDate': now, 'completedDate': now, 'scanDirection': body.scanDirection,
                 'scannerId': None, 'scannerVersionMeta': None, 'message': None, 'customConfig': False}] if body.verbose else []
-    return {'id': ident, 'result': {'outcome': outcome, 'response': None, 'scannerResults': details},
-            'redactedInput': body.input, 'scanners': None}
+    result = {'id': ident, 'result': {'outcome': outcome, 'response': None, 'scannerResults': details},
+              'redactedInput': body.input, 'scanners': None}
+    if decision is not None:
+        result['decision'] = decision.model_dump(exclude_none=True)
+    return result

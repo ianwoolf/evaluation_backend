@@ -1,0 +1,29 @@
+{
+  "state": {
+    "actual_output": {"claim": "complete"},
+    "tools_called": [{"name": "refund_order", "status": "pending"}]
+  },
+  "questions": {
+    "claim_is_supported": {
+      "type": "noul",
+      "instructions": "Does the reply report the same refund status as the tool?",
+      "mock": {
+        "path": "actual_output.claim",
+        "operator": "equals",
+        "compare_path": "tools_called.0.status"
+      }
+    },
+    "refund_status": {
+      "type": "choice",
+      "instructions": "What refund status did the tool report?",
+      "criteria": {"pending": "Waiting for confirmation", "complete": "Refund succeeded"},
+      "mock": {"path": "tools_called.0.status"}
+    },
+    "completion": {
+      "type": "score",
+      "instructions": "Which completion level did the tool report?",
+      "criteria": ["none", "pending", "complete"],
+      "mock": {"path": "tools_called.0.status"}
+    }
+  }
+}

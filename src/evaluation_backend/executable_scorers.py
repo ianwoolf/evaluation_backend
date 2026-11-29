@@ -8,8 +8,9 @@ from urllib.parse import quote
 import httpx
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, model_validator
 from evaluation_backend.experiment import Score
+from evaluation_backend.decision_mock import DecisionQuestion, DecisionRequest, decide
 
-ROOTS={'input','actual_output','expected_output','retrieval_context','tools_called','expected_tools','trajectory'}
+ROOTS={'input','actual_output','expected_output','retrieval_context','tools_called','expected_tools','trajectory','final_state','components'}
 PATH=re.compile(r'^[a-zA-Z_][a-zA-Z_0-9]*(?:\.[a-zA-Z_0-9]+)*$')
 TOKEN=re.compile(r'{{\s*([a-zA-Z_][a-zA-Z_0-9.]*)\s*}}')
 class Rule(BaseModel):
@@ -31,7 +32,7 @@ class Judge(BaseModel):
     engine:Literal['llm_judge']
     strategy:Literal['prompt','geval']='prompt'
     model_id:str=Field(min_length=1,max_length=128)
-    inputs:list[str]=Field(min_length=1,max_length=7)
+    inputs:list[str]=Field(min_length=1,max_length=len(ROOTS))
     prompt:str=Field(default='',max_length=32000)
     criteria:str=Field(default='',max_length=16000)
     steps:list[str]=Field(default_factory=list,max_length=30)
@@ -46,8 +47,35 @@ class Judge(BaseModel):
                 if not PATH.fullmatch(p) or p.split('.')[0] not in self.inputs:raise ValueError('Placeholder must reference a selected input')
         elif bool(self.criteria.strip())==bool(self.steps):raise ValueError('G-Eval requires criteria OR steps')
         return self
-Execution=Annotated[Rule|Judge,Field(discriminator='engine')]
+class DecisionExecution(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    engine: Literal['decision']
+    inputs: list[str] = Field(min_length=1, max_length=len(ROOTS))
+    questions: dict[str, DecisionQuestion] = Field(min_length=1, max_length=32)
+
+    @model_validator(mode='after')
+    def check_inputs(self):
+        if not set(self.inputs) <= ROOTS or len(set(self.inputs)) != len(self.inputs):
+            raise ValueError('Invalid decision evidence inputs')
+        if all(question.type == 'choice' for question in self.questions.values()):
+            raise ValueError('Include a Noul or Score question to produce a numeric assessment')
+        for question in self.questions.values():
+            if question.mock is None:
+                raise ValueError('Configure a mock evidence condition for each question')
+            for path in (question.mock.path, question.mock.compare_path):
+                if path and path.split('.')[0] not in self.inputs:
+                    raise ValueError('Mock conditions must reference selected evidence')
+        return self
+
+
+Execution=Annotated[Rule|Judge|DecisionExecution,Field(discriminator='engine')]
 ADAPTER=TypeAdapter(Execution)
+
+
+class InsufficientDecisionEvidence(ValueError):
+    pass
+
+
 def validate_execution(value):
     if value.get('engine') == 'git':
         from evaluation_backend.git_scorers import GitExecution
@@ -90,6 +118,20 @@ def evaluate_execution(config,envelope,judge=judge_complete):
             raise ValueError('Git scorer must return score in [0,1] and reason')
         return Score(float(value['score']),value['reason'][:8000])
     c=ADAPTER.validate_python(config)
+    if isinstance(c, DecisionExecution):
+        state = {key: envelope[key] for key in c.inputs if key in envelope}
+        result = decide(DecisionRequest(state=state, questions=c.questions))
+        total = weight = 0.0
+        for ident, answer in result.answers.items():
+            if answer.status != 'completed':
+                raise InsufficientDecisionEvidence(f'Insufficient evidence for decision question {ident}')
+            if answer.type == 'choice':
+                continue
+            question_weight = c.questions[ident].weight
+            total += question_weight * (answer.noul if answer.type == 'noul' else answer.score)
+            weight += question_weight
+        return Score(total / weight, 'Mock decision from configured evidence conditions',
+                     source=result.source, decision=result.model_dump(exclude_none=True))
     if isinstance(c,Rule):
         actual=lookup(envelope,c.actual);expected=lookup(envelope,c.expected_path) if c.expected_path else c.literal
         if c.operator=='equals':passed=type(actual) is type(expected) and actual==expected

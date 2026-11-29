@@ -1,0 +1,30 @@
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: evaluation-agent-runtime
+  namespace: evaluation
+rules:
+- apiGroups: [apps]
+  resources: [deployments]
+  verbs: [get, create, delete]
+- apiGroups: ['']
+  resources: [services]
+  verbs: [get, create, delete]
+- apiGroups: ['']
+  resources: [secrets]
+  resourceNames: [codex-agent-token]
+  verbs: [get]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: evaluation-agent-runtime
+  namespace: evaluation
+subjects:
+- kind: ServiceAccount
+  name: evaluation-api
+  namespace: evaluation
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: evaluation-agent-runtime

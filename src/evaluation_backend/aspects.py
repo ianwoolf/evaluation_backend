@@ -33,10 +33,17 @@ def aspect_results(context, samples):
     def group(aspect, source):
         return groups.setdefault((aspect, source), dict(aspect=aspect, source=source, evaluated=0, passed=0, errors=0, missing=0, expected=0))
     mode = 'mock' if context.get('feature_modes', {}).get('scoring_enabled') is False or context.get('scoring_mode') == 'mock' else 'real'
+    expected_sources = {}
     for d in selections:
-        for aspect in {b['aspect'] for b in d.get('scorer_bindings', [])}:
-            group(aspect, mode)['expected'] += d.get('sample_count', 0)
-            dataset_groups[(d['dataset_id'],aspect,mode)] = dict(dataset_id=d['dataset_id'],aspect=aspect,source=mode,evaluated=0,passed=0,errors=0,missing=0)
+        configured = {}
+        for binding in d.get('scorer_bindings', []):
+            engine = (binding.get('execution') or {}).get('execution', {}).get('engine')
+            configured.setdefault(binding['aspect'], set()).add('mock' if engine == 'decision' else mode)
+        for aspect, sources in configured.items():
+            source = next(iter(sources)) if len(sources) == 1 else 'mixed'
+            expected_sources[(d['dataset_id'], aspect)] = source
+            group(aspect, source)['expected'] += d.get('sample_count', 0)
+            dataset_groups[(d['dataset_id'],aspect,source)] = dict(dataset_id=d['dataset_id'],aspect=aspect,source=source,evaluated=0,passed=0,errors=0,missing=0)
     for sample in samples:
         selected = [b for b in bindings if b['dataset_id'] == sample.get('dataset_id', context.get('dataset_id'))]
         scores = {s['scorerId']: s for s in sample.get('scores', [])}
@@ -46,7 +53,8 @@ def aspect_results(context, samples):
         for aspect, ids in aspects.items():
             values = [scores.get(i) for i in ids]
             sources = {s.get('source', mode) for s in values if s}
-            source = next(iter(sources)) if len(sources) == 1 else 'mixed' if sources else mode
+            expected_source = expected_sources.get((sample.get('dataset_id', context.get('dataset_id')), aspect), mode)
+            source = next(iter(sources)) if len(sources) == 1 else 'mixed' if sources else expected_source
             g = group(aspect, source); g['evaluated'] += 1
             missing = any(s is None for s in values)
             error = sample['status'] == 'ERROR' or any(s and s.get('status') == 'error' for s in values)

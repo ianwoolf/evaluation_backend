@@ -37,8 +37,15 @@ class ContentPolicy(BaseModel):
                     # Preserve aggregate classification evidence, not source label spelling.
                     g['strategy'] = ''
             result['error'] = 'Sample execution failed' if result.get('error') else None
-            result['scores'] = [{**{k: s[k] for k in ('scorerId', 'scorerVersion', 'value', 'passed') if k in s}, 'reason': ''} for s in result.get('scores', [])]
-            result['trace'] = [{'name': 'Execution step', 'kind': s.get('kind', 'SCORER'), 'durationMs': s.get('durationMs', 0), 'detail': ''} for s in result.get('trace', [])]
+            result['scores'] = [{**{k: s[k] for k in ('scorerId', 'scorerVersion', 'value', 'passed', 'source') if k in s}, 'reason': ''} for s in result.get('scores', [])]
+            for step in result.get('trace', []):
+                component = identity(step.get('component'))
+                clean = {'name': 'Execution step', 'kind': step.get('kind', 'SCORER'),
+                         'durationMs': step.get('durationMs', 0), 'detail': ''}
+                if component and step.get('provenance') in {'configured', 'observed'}:
+                    clean.update(component=component, provenance=step['provenance'])
+                step.clear()
+                step.update(clean)
         return result
 
     def observation(self, value):
@@ -57,9 +64,26 @@ class ContentPolicy(BaseModel):
         if not self.restricted: return deepcopy(value)
         if 'span' in value:
             span = value['span']
-            return {'span': {k: span[k] for k in ('traceId', 'spanId', 'parentSpanId', 'startTimeUnixNano', 'endTimeUnixNano', 'kind') if k in span}}
+            kept = {k: span[k] for k in ('traceId', 'spanId', 'parentSpanId', 'startTimeUnixNano', 'endTimeUnixNano', 'kind') if k in span}
+            if span.get('name') == 'agent.component':
+                prefix = 'evaluation.component.'
+                attrs = {a['key'].removeprefix(prefix): a.get('value', {}).get('stringValue')
+                         for a in span.get('attributes', []) if a.get('key', '').startswith(prefix)}
+                ref = identity({key: attrs.get(key) for key in ('kind', 'id', 'version')})
+                if ref and attrs.get('provenance') in {'configured', 'observed'}:
+                    kept['attributes'] = [{'key': prefix + key, 'value': {'stringValue': val}}
+                                          for key, val in {**ref, 'provenance': attrs['provenance']}.items()]
+            return {'span': kept}
         if 'scores' in value and 'latencyMs' in value: return self.sample(value)
         return self.observation(value)
+
+
+def identity(value):
+    from evaluation_backend.agent_target import ComponentRef
+    try:
+        return ComponentRef.model_validate(value).model_dump()
+    except ValueError:
+        return None
 
 
 def policy_for(service, project, evaluation):
