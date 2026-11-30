@@ -3,7 +3,8 @@ from evaluation_backend.guardrail_contracts import ProviderId
 from evaluation_backend.observability import observed
 from typing import Literal, Annotated
 import re
-from fastapi import APIRouter, Depends, Header, HTTPException, Query
+from uuid import uuid4
+from fastapi import APIRouter, Body, Depends, Header, HTTPException, Query
 from pydantic import BaseModel, ConfigDict, Field
 from evaluation_backend.runs import authorize, start_run, StartRun, DatasetSelection, kube
 from evaluation_backend.environments import environment_version
@@ -159,10 +160,10 @@ class TriggerTarget(BaseModel):
     endpoint_url: str | None = Field(default=None, min_length=1, max_length=2048)
     model_config=ConfigDict(extra='forbid')
     name: str = Field(default='',max_length=200)
-    config_revision: str = Field(
-        min_length=1, max_length=128,
-        description='Copy the complete revision from GET /targets/{evaluation_id}/config, including any slash suffix. '
-                    'The revision in the Evaluation list is not the trigger revision.',
+    config_revision: str | None = Field(
+        default=None, min_length=1, max_length=128,
+        description='Omit to use the latest saved configuration. To pin a configuration or use an upload, '
+                    'copy the complete revision from GET /targets/{evaluation_id}/config, including any slash suffix.',
     )
     upload_id: str | None = Field(default=None,pattern=r'^upload-[a-f0-9]{32}$')
     datasets: list[DatasetSelection] | None = Field(default=None, min_length=1, max_length=20)
@@ -171,15 +172,16 @@ class TriggerTarget(BaseModel):
 @router.post('/targets/{evaluation_id}/runs')
 @observed('target.trigger', project_id='x_project_id', target_id='evaluation_id')
 def trigger(
-    evaluation_id: str, value: TriggerTarget, x_project_id: str = Header(min_length=1),
-    idempotency_key: str = Header(
-        min_length=16, max_length=128,
-        description='Generate a new random UUID (UUID v4) for each new run. Use the same UUID and request body '
-                    'when retrying the same request after a timeout. Generate another UUID for a separate run.',
+    evaluation_id: str, value: TriggerTarget | None = Body(default=None), x_project_id: str = Header(min_length=1),
+    idempotency_key: str | None = Header(
+        default=None, min_length=16, max_length=128,
+        description='Optional. Generate a new random UUID (UUID v4) to safely retry the same request. '
+                    'Without a key, each call creates a separate run.',
     ),
     service=Depends(get_service), cluster=Depends(kube),
 ):
-    return trigger_target(evaluation_id, value, x_project_id, idempotency_key, service, cluster)
+    return trigger_target(evaluation_id, value or TriggerTarget(), x_project_id,
+                          idempotency_key or str(uuid4()), service, cluster)
 
 
 class TriggerEndpoint(BaseModel):
@@ -251,8 +253,11 @@ def run_endpoint(config, options, service, project):
 
 def trigger_target(ident, value, x_project_id, idempotency_key, service, cluster, *, config=None, comparison_plan=None, group_index=None, connection=None):
     config=config if config is not None else load_config(service,x_project_id,ident)
-    if config['_revision']!=value.config_revision:raise Conflict('Target config changed; reload before triggering')
+    if value.config_revision is not None and config['_revision'] != value.config_revision:
+        raise Conflict('Target config changed; reload before triggering')
     selections = value.datasets or [DatasetSelection(**d, upload_id=value.upload_id) for d in configured_datasets(config)]
+    if value.config_revision is None and any(selection.upload_id for selection in selections):
+        raise HTTPException(422, 'config_revision is required when triggering with uploaded cases')
     allowed = {(d['dataset_id'], d['dataset_version']) for d in configured_datasets(config)}
     if config.get('execution_mode')=='guardrail' and (len(selections)!=len(allowed) or {(d.dataset_id,d.dataset_version) for d in selections}!=allowed):
         raise HTTPException(422, 'Every run of this Evaluation version must use all configured datasets')

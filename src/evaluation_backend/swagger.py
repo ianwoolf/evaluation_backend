@@ -13,15 +13,16 @@ OPERATIONS = {
     ),
     ('/targets/{evaluation_id}/config', 'get'): (
         'Evaluation', 'Get the evaluation configuration revision',
-        'Use the returned revision as config_revision when triggering. Use id from the Evaluation list as evaluation_id.',
+        'Use id from the Evaluation list as evaluation_id. The returned revision can be used to pin a trigger '
+        'and is required when using uploaded cases.',
     ),
     ('/targets/{evaluation_id}/runs', 'post'): (
         'Evaluation', 'Trigger an evaluation',
-        'Use the configured Dataset. Omit endpoint_url, provider and guardrail_id to use the default endpoint. '
+        'Omit the body to run the latest saved configuration with its configured Dataset and endpoint. '
         'Alternatively, supply an enabled registry URL in endpoint_url, or a provider and guardrail_id pair. '
-        'Omit concurrency to use the environment default. Generate a new random UUID for Idempotency-Key for each new run. '
-        'Copy config_revision from the configuration detail response rather than the Evaluation list. '
-        'To run with an Excel workbook, upload it first and map each returned items[].id to datasets[].upload_id.',
+        'Omit concurrency to use the environment default. Supply an Idempotency-Key for safe retries. '
+        'For an Excel run, upload the workbook first, use the same config_revision, and map each returned '
+        'items[].id to datasets[].upload_id.',
     ),
     ('/targets/{evaluation_id}/benchmark-upload', 'post'): (
         'Evaluation', 'Upload and validate an Excel workbook',
@@ -108,7 +109,8 @@ def register_evaluation_docs(app, *, auth_required):
             spec['paths'].setdefault(full_path, {})[method] = operation
         trigger = spec['paths'][PREFIX + '/targets/{evaluation_id}/runs']['post']
         trigger['requestBody']['content']['application/json']['examples'] = {
-            'defaultEndpoint': {'summary': 'Use the configured default', 'value': {'config_revision': '<revision>'}},
+            'latest': {'summary': 'Use the latest saved configuration', 'value': {}},
+            'pinned': {'summary': 'Pin the configuration revision', 'value': {'config_revision': '<revision>'}},
             'endpointUrl': {'summary': 'Override with a registered URL', 'value': {
                 'config_revision': '<revision>', 'concurrency': 16, 'endpoint_url': 'https://guardrail.example/scans',
             }},

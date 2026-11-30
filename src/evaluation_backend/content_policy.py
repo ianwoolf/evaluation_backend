@@ -65,6 +65,9 @@ class ContentPolicy(BaseModel):
         if 'span' in value:
             span = value['span']
             kept = {k: span[k] for k in ('traceId', 'spanId', 'parentSpanId', 'startTimeUnixNano', 'endTimeUnixNano', 'kind') if k in span}
+            if any(a.get('key') == 'evaluation.timing.unavailable' and a.get('value', {}).get('boolValue') is True
+                   for a in span.get('attributes', [])):
+                kept['attributes'] = [{'key': 'evaluation.timing.unavailable', 'value': {'boolValue': True}}]
             if span.get('name') == 'agent.component':
                 prefix = 'evaluation.component.'
                 attrs = {a['key'].removeprefix(prefix): a.get('value', {}).get('stringValue')

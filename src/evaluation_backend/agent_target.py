@@ -72,7 +72,8 @@ class HttpAgentTarget:
     def request(self, payload, timeout=None):
         if timeout is None:
             timeout = min(600, max(1, float(os.getenv("EVAL_AGENT_TIMEOUT_SECONDS", "30"))))
-        response = httpx.post(self.url, json=payload, headers=self.headers, timeout=timeout)
+        from evaluation_backend.observability import correlation_headers
+        response = httpx.post(self.url, json=payload, headers={**self.headers, **correlation_headers()}, timeout=timeout)
         response.raise_for_status()
         return response.json()
 

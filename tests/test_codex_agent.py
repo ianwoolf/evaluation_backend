@@ -103,3 +103,79 @@ def test_managed_runtime_initializes_empty_codex_home(monkeypatch,tmp_path):
     monkeypatch.setattr(adapter.subprocess,'check_output',check)
     with pytest.raises(RuntimeError,match='initialized'):
         adapter.run_codex('hello')
+
+
+def test_debug_failure_retains_captured_requests_and_history(monkeypatch):
+    import evaluation_backend.codex_agent as adapter
+    from fastapi import HTTPException
+    monkeypatch.setenv('EVAL_CODEX_TOKEN', 'test-secret')
+    def fail(message, history, telemetry, trace_id):
+        assert history == [{'role': 'user', 'content': 'first question'}]
+        assert trace_id == 'a' * 32
+        telemetry['requests'].append({'status_code': 429, 'request': {'api_key': 'private'}})
+        raise HTTPException(502, 'Provider failed')
+    monkeypatch.setattr(adapter, 'run_codex', fail)
+    client = TestClient(app)
+    payload = {'message': 'continue', 'history': [{'role': 'user', 'content': 'first question'}], 'trace_id': 'a' * 32}
+    assert client.post('/debug/invoke', json=payload).status_code == 401
+    response = client.post('/debug/invoke', json=payload, headers={'Authorization': 'Bearer test-secret'})
+    assert response.status_code == 200
+    assert response.json()['status'] == 'error'
+    request = response.json()['telemetry']['requests'][0]
+    assert request['status_code'] == 429 and request['request']['api_key'] == '[redacted]'
+
+
+def test_raw_tool_output_is_included_in_evidence():
+    result = evidence({'status': 'pending', 'answer': 'Pending'}, [
+        {'type': 'item.completed', 'item': {'id': 'tool', 'type': 'command_execution',
+            'command': 'cat orders.json', 'exit_code': 0, 'aggregated_output': '{"refund_status":"pending"}'}}
+    ], '0.153.2')
+    assert result['tools_called'][0]['result']['output'] == '{"refund_status":"pending"}'
+
+
+def test_cli_stream_pairs_command_and_mcp_items_and_preserves_untimed_tools():
+    import subprocess
+    import sys
+    from evaluation_backend.codex_agent import read_cli_events
+    import json
+
+    source = '''
+import json, sys, time
+sys.stdin.read()
+def emit(event, ident, kind, **values):
+    print(json.dumps({'type': event, 'item': {'id': ident, 'type': kind, **values}}), flush=True)
+emit('item.started', 'cmd', 'command_execution')
+emit('item.started', 'mcp', 'mcp_tool_call')
+time.sleep(.04)
+emit('item.completed', 'cmd', 'command_execution', exit_code=0, command='cat orders.json')
+emit('item.completed', 'mcp', 'mcp_tool_call', server='orders', tool='lookup', status='completed')
+emit('item.completed', 'search', 'web_search', query='fixture')
+'''
+    process = subprocess.Popen([sys.executable, '-u', '-c', source], stdin=subprocess.PIPE,
+                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    stdout, stderr, timings = read_cli_events(process, 'fixture', 5)
+    assert not stderr
+    result = evidence({'status': 'pending', 'answer': 'Pending'}, [json.loads(line) for line in stdout.splitlines()],
+                      '0.153.2', timings, 'a'*32, 'b'*16)
+    AgentResult.model_validate(result)
+    cmd, mcp, search = result['tools_called']
+    assert cmd['duration_ms'] > 0 and mcp['duration_ms'] > 0
+    assert mcp['name'] == 'orders.lookup'
+    assert 'duration_ms' not in search and 'ended_at_unix_ns' in search
+    assert {call['trace_id'] for call in (cmd, mcp, search)} == {'a'*32}
+    assert {call['parent_span_id'] for call in (cmd, mcp, search)} == {'b'*16}
+    assert len({call['span_id'] for call in (cmd, mcp, search)}) == 3
+
+
+def test_invoke_propagates_valid_traceparent(monkeypatch):
+    import evaluation_backend.codex_agent as adapter
+    monkeypatch.setenv('EVAL_CODEX_TOKEN', 'test-secret')
+    seen = []
+    def execute(message, **context):
+        seen.append(context)
+        return {'actual_output': message}
+    monkeypatch.setattr(adapter, 'run_codex', execute)
+    response = TestClient(app).post('/invoke', json={'input': {'message': 'fixture'}},
+        headers={'Authorization': 'Bearer test-secret', 'traceparent': f"00-{'a'*32}-{'b'*16}-01"})
+    assert response.status_code == 200
+    assert seen == [{'trace_id': 'a'*32, 'parent_span_id': 'b'*16}]

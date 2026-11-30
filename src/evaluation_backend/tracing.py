@@ -2,6 +2,7 @@
 import os
 import json
 import functools
+import re
 from contextlib import contextmanager
 from opentelemetry import trace
 from opentelemetry.trace import Status, StatusCode, SpanKind
@@ -63,6 +64,68 @@ def payload(current,kind,value):
             current.set_attribute('evaluation.'+kind+'.truncated',True)
             text=text[:32000]
         current.set_attribute('evaluation.'+kind,text)
+
+
+def export_agent_spans(parent, output, sample_id):
+    """Send observed remote child spans to the same collector as the Runner spans."""
+    collector = os.getenv('EVAL_COLLECTOR_URL')
+    context = parent.get_span_context()
+    if not collector or not context.is_valid or not context.trace_flags.sampled:
+        return
+    trace_id, parent_id = f'{context.trace_id:032x}', f'{context.span_id:016x}'
+    from evaluation_backend.targets import env_target
+    target = env_target() or {}
+    agent = next((ref for ref in (target.get('components') or []) if ref.get('kind') == 'agent'), {})
+    common = {'evaluation.sample_id': sample_id, 'evaluation.agent.id': agent.get('id', target.get('id', '')),
+              'evaluation.agent.version': agent.get('version', str(target.get('version', '')))}
+    spans = []
+
+    def add(record, name, attributes, failed=False, client=False):
+        span_id = record.get('span_id', '')
+        if (record.get('trace_id') != trace_id or record.get('parent_span_id') != parent_id
+                or not isinstance(span_id, str) or not re.fullmatch(r'[0-9a-f]{16}', span_id)
+                or span_id in ('0' * 16, parent_id)):
+            return
+        end = record.get('ended_at_unix_ns')
+        start = record.get('started_at_unix_ns', end)
+        if not all(isinstance(value, str) and re.fullmatch(r'[1-9][0-9]{0,19}', value) for value in (start, end)) or int(start) > int(end):
+            return
+        values = {**common, **attributes}
+        if 'started_at_unix_ns' not in record:
+            values['evaluation.timing.unavailable'] = True
+        attrs = []
+        for key, value in values.items():
+            if isinstance(value, bool):
+                attrs.append({'key': key, 'value': {'boolValue': value}})
+            elif isinstance(value, int):
+                attrs.append({'key': key, 'value': {'intValue': str(value)}})
+            elif isinstance(value, str):
+                attrs.append({'key': key, 'value': {'stringValue': value[:256]}})
+        child = {'traceId': trace_id, 'spanId': span_id, 'parentSpanId': parent_id, 'name': name,
+                 'kind': 3 if client else 1, 'startTimeUnixNano': start, 'endTimeUnixNano': end, 'attributes': attrs}
+        if failed:
+            child['status'] = {'code': 2}
+        spans.append(child)
+
+    for call in output.get('tools_called') or []:
+        add(call, 'agent.tool.call', {'evaluation.tool.name': call.get('name'), 'evaluation.tool.call_id': call.get('call_id'),
+                                      'evaluation.tool.status': call.get('status'), 'evaluation.timing.source': call.get('timing_source')},
+            failed=call.get('status') in ('failed', 'error'))
+    for request in output.get('trajectory') or []:
+        if request.get('event') == 'llm.request':
+            add(request, 'agent.llm.request', {'http.response.status_code': request.get('status_code')},
+                failed=request.get('status') in ('error', 'interrupted'), client=True)
+    if not spans:
+        return
+    import httpx
+    try:
+        response = httpx.post(collector.rstrip('/') + '/v1/traces', timeout=5,
+            headers={'Authorization': 'Bearer ' + os.getenv('EVAL_STORAGE_TOKEN', '')},
+            json={'resourceSpans': [{'resource': {'attributes': [{'key': 'service.name', 'value': {'stringValue': 'evaluation-agent'}}]},
+                                     'scopeSpans': [{'scope': {'name': 'evaluation.agent'}, 'spans': spans}]}]})
+        response.raise_for_status()
+    except httpx.HTTPError as error:
+        event('agent.trace.export_failed', level='WARNING', error=error, sample_id=sample_id)
 
 def traced(name):
     def decorate(fn):

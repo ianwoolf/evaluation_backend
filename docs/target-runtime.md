@@ -1,5 +1,9 @@
 # Target versions and standalone Agent runtime
 
+For saved debug conversations and model request capture, see
+[Agent debug chat](agent-debug-chat.md). This requires rebuilding the Agent image
+with the new relay module and redeploying API/Web.
+
 ## Current local installation
 
 Open `http://127.0.0.1:18083/individual/evaluation/targets` and select

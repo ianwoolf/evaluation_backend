@@ -124,6 +124,7 @@ mkdir "$agent_build_dir/context"
 cp -R "$agent_build_dir/package/vendor/aarch64-unknown-linux-musl" \
   "$agent_build_dir/context/vendor"
 cp src/evaluation_backend/codex_agent.py "$agent_build_dir/context/agent.py"
+cp src/evaluation_backend/codex_capture.py "$agent_build_dir/context/codex_capture.py"
 docker build --platform linux/arm64 -f deploy/Dockerfile.agent \
   -t evaluation-codex-agent:my-release "$agent_build_dir/context"
 ```

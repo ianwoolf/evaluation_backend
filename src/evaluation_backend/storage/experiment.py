@@ -117,6 +117,7 @@ class StoredExperiment:
                     if agent_mode:
                         from evaluation_backend.agent_target import record_identities
                         record_identities(result['output'], result['id'], result['trace'])
+                        tracing.export_agent_spans(target_span, result['output'], result['id'])
                         score_output = result['output']['actual_output']
                         # Runtime evidence takes precedence over similarly named fixture data.
                         runtime_fields = {'trajectory', 'tools_called', 'retrieval_context', 'final_state', 'components'}

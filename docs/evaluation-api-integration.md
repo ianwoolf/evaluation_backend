@@ -34,6 +34,14 @@ revision=$(jq -er '.revision' <<< "$config") || exit 1
 
 ## 3. 触发一次测评
 
+只想用当前配置运行时，可以省略请求体。服务会读取最新保存的 Evaluation 和关联 Dataset，并使用默认 endpoint 和环境并发度。没有指定 `Idempotency-Key` 时，每次调用都会启动一次新测评。
+
+```bash
+curl -fsS "${api_headers[@]}" -X POST "$api_base/targets/$evaluation_id/runs"
+```
+
+本地免鉴权部署可省略项目头。启用鉴权的环境仍需提供项目头和 Bearer token。
+
 下面的函数为一次新测评生成随机 UUID v4，并保存本次请求体和响应供后续操作使用。
 
 ```bash

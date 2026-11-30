@@ -56,6 +56,32 @@ def test_dataset_first_atomic_configuration_and_subset(setup,monkeypatch):
  assert k.created==1
 
 
+def test_trigger_accepts_only_evaluation_id_and_uses_latest_config(setup, monkeypatch):
+ c,k,h,service,body=prepare(setup,monkeypatch)
+ body['config']['default_endpoint']={'provider':'f5','guardrail_id':'g'}
+ saved=c.post(ROOT+'/targets/g/configuration',json=body,headers=h).json()
+ body['revision']=saved['revision']
+ body['config']['guardrail_bindings'][0]['aspect_name']='Latest aspect'
+ updated=c.post(ROOT+'/targets/g/configuration',json=body,headers=h)
+ assert updated.status_code==200,updated.text
+
+ url=ROOT+'/targets/g/runs'
+ no_key={key:value for key,value in h.items() if key.lower()!='idempotency-key'}
+ for _ in range(2):
+  response=c.post(url,headers=no_key)
+  assert response.status_code==200,response.text
+  context=service.storage.get('run-contexts','p',response.json()['experiment_id'])
+  assert context['evaluation_config_version']==updated.json()['version']
+  assert context['guardrail_bindings'][0]['aspect_name']=='Latest aspect'
+ first=c.post(url,headers=h)
+ assert first.status_code==200,first.text
+ assert c.post(url,headers=h).json()['id']==first.json()['id']
+ assert k.created==3
+ assert c.post(url,headers=no_key,json={'config_revision':saved['revision']}).status_code==409
+ uploaded=c.post(url,headers=no_key,json={'upload_id':'upload-'+'a'*32})
+ assert uploaded.status_code==422 and 'config_revision is required' in uploaded.json()['detail']
+
+
 def test_integration_swagger_documents_live_routes(setup):
  c,_,_,headers=setup
  docs=c.get(ROOT+'/docs')
@@ -70,6 +96,8 @@ def test_integration_swagger_documents_live_routes(setup):
  assert [p['name'] for p in trigger['parameters'] if p['in']=='path']==['evaluation_id']
  key=next(p for p in trigger['parameters'] if p['name'].lower()=='idempotency-key')
  assert 'random UUID' in key['description']
+ assert key['required'] is False
+ assert not trigger['requestBody'].get('required',False)
  assert trigger['security']==[{'BearerAuth':[]}]
  assert trigger['requestBody']['content']['application/json']['examples']['endpointUrl']['value']['endpoint_url']
  assert trigger['requestBody']['content']['application/json']['examples']['workbook']['value']['datasets'][0]['upload_id']
