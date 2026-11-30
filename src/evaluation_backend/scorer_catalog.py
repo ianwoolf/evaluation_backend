@@ -64,19 +64,27 @@ class Document(BaseModel):
 
 router = APIRouter(prefix='/api/v1/evaluations/scorers', dependencies=[Depends(authorize)])
 
+def public_scorer(value):
+    # Match Document defaults for older/script-created records without altering pins.
+    return {'source': 'CUSTOM', 'enabled': True, **public(value)}
+
+
 @router.get('')
 def listing(x_project_id: str = Header(min_length=1), offset: int = Query(0, ge=0, le=9900), limit: int = Query(100, ge=1, le=100), service=Depends(get_service)):
-    return service.page('scorers', x_project_id, offset=offset, limit=limit)
+    page = service.page('scorers', x_project_id, offset=offset, limit=limit)
+    return {**page, 'items': [public_scorer(item) for item in page['items']]}
 
 @router.get('/{ident}')
 def get(ident: str, x_project_id: str = Header(min_length=1), service=Depends(get_service)):
-    return public(service.storage.get('scorers', x_project_id, ident))
+    return public_scorer(service.storage.get('scorers', x_project_id, ident))
 
 @router.post('/{ident}')
 def save(ident: str, value: Document, x_project_id: str = Header(min_length=1), service=Depends(get_service)):
     if ident != value.id: raise HTTPException(422, 'Scorer ID mismatch')
     if len(value.model_dump_json().encode()) > 1_000_000: raise HTTPException(413, 'Scorer exceeds 1 MB')
     data = value.model_dump(mode='json', exclude_none=True, exclude_unset=True, exclude={'revision'})
+    data.setdefault('source', value.source)
+    data.setdefault('enabled', value.enabled)
     try: current = service.storage.get('scorers', x_project_id, ident)
     except NotFound:
         verify_git_versions(data['versions'])

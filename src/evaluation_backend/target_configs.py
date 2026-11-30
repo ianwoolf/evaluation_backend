@@ -2,6 +2,7 @@
 from evaluation_backend.guardrail_contracts import ProviderId
 from evaluation_backend.observability import observed
 from typing import Literal, Annotated
+from copy import deepcopy
 import re
 from fastapi import APIRouter, Depends, Header, HTTPException, Query
 from pydantic import BaseModel, ConfigDict, Field
@@ -306,7 +307,7 @@ def evaluation_dataset(target):
     if 'evaluation_dataset' in target:
         return target['evaluation_dataset']
     config = target.get('evaluation_config')
-    if not config or config.get('execution_mode') != 'guardrail' or 'dataset_id' not in config:
+    if not config or 'dataset_id' not in config:
         return None
     names = config.get('benchmark_names') or {}
     bindings = {(b['dataset_id'], b['dataset_version']): b for b in config.get('guardrail_bindings') or []}
@@ -318,7 +319,9 @@ def evaluation_dataset(target):
         members.append({'benchmark_id': benchmark_id, 'benchmark_version': version,
                         'tab_name': names.get(benchmark_id), 'evaluator': evaluator})
     return {'id': 'dataset-' + target['id'], 'evaluation_id': target['id'],
-            'name': config.get('benchmark_dataset_name') or target['name'], 'benchmarks': members}
+            'name': config.get('benchmark_dataset_name') or target['name'], 'benchmarks': members,
+            **({'execution_mode': 'legacy', 'scorer_selection': config.get('scorer_selection', 'shared'),
+                'scorer_ids': config.get('scorer_ids', [])} if config.get('execution_mode') != 'guardrail' else {})}
 
 
 def runtime_config(target, dataset=None):
@@ -329,6 +332,11 @@ def runtime_config(target, dataset=None):
         return config
     refs = [{'dataset_id': b['benchmark_id'], 'dataset_version': b['benchmark_version']}
             for b in dataset['benchmarks']]
+    if dataset.get('execution_mode') == 'legacy':
+        return {**config, **refs[0], 'datasets': refs, 'benchmark_dataset_name': dataset['name'],
+                'benchmark_names': {b['benchmark_id']: b['tab_name'] for b in dataset['benchmarks'] if b.get('tab_name')},
+                'execution_mode': 'legacy', 'guardrail_bindings': None,
+                'scorer_selection': dataset.get('scorer_selection', 'dataset'), 'scorer_ids': dataset.get('scorer_ids', [])}
     return {**config, **refs[0], 'datasets': refs, 'benchmark_dataset_name': dataset['name'],
             'benchmark_names': {b['benchmark_id']: b['tab_name'] for b in dataset['benchmarks'] if b['tab_name']},
             'guardrail_bindings': [{**ref, **member['evaluator']} for ref, member in zip(refs, dataset['benchmarks'])
@@ -338,7 +346,7 @@ def runtime_config(target, dataset=None):
 def selected_dataset(service, project, target):
     if ident := target.get('evaluation_dataset_id'):
         return service.storage.get('evaluation-datasets', project, ident)
-    legacy = evaluation_dataset(target)
+    legacy = evaluation_dataset(legacy_target(service, project, target))
     if legacy:
         try:
             return service.storage.get('evaluation-datasets', project, legacy['id'])
@@ -347,11 +355,40 @@ def selected_dataset(service, project, target):
     return legacy
 
 
+def legacy_target(service, project, target):
+    if target.get('evaluation_config'):
+        return target
+    try:
+        config = service.storage.get('target-configs', project, target['id'])
+    except NotFound:
+        return target
+    return {**target, 'evaluation_config': config}
+
+
+def dataset_evaluators(dataset, service, project):
+    """Expose all pinned evaluator references; reads never mutate stored resources."""
+    if dataset.get('execution_mode') != 'legacy':
+        return dataset
+    dataset = deepcopy(dataset)
+    for member in dataset['benchmarks']:
+        try:
+            schema = service.dataset_version(project, member['benchmark_id'], member['benchmark_version'])
+        except NotFound:
+            schema = {}
+        ids = schema.get('scorerIds', []) if dataset.get('scorer_selection') == 'dataset' else dataset.get('scorer_ids', [])
+        specs = schema.get('metadata', {}).get('evaluation', {}).get('scorers', {})
+        member['evaluators'] = [{'scorer_id': ident, 'scorer_version': int(specs[ident]['version'])
+                                if str(specs.get(ident, {}).get('version', '')).isdigit() else None} for ident in ids]
+    return dataset
+
+
 def with_evaluation_dataset(target, service, project):
+    target = legacy_target(service, project, target)
     dataset = selected_dataset(service, project, target)
     if dataset is None:
         return target
-    return {**target, 'evaluation_dataset': public(dataset), 'evaluation_config': runtime_config(target, dataset)}
+    return {**target, 'evaluation_dataset': public(dataset_evaluators(dataset, service, project)),
+            'evaluation_config': runtime_config(target, dataset)}
 
 
 class DatasetMember(BaseModel):
@@ -359,10 +396,13 @@ class DatasetMember(BaseModel):
     benchmark_id: str = Field(min_length=1, max_length=128)
     benchmark_version: int = Field(ge=1, strict=True)
     tab_name: str | None = None
-    evaluator: GuardrailDatasetConfig
+    evaluator: GuardrailDatasetConfig | None = None
 
 
 class SaveEvaluationDataset(BaseModel):
+    execution_mode: Literal['guardrail', 'legacy'] = 'guardrail'
+    scorer_selection: Literal['shared', 'dataset'] = 'dataset'
+    scorer_ids: list[str] = Field(default_factory=list, max_length=100)
     model_config = ConfigDict(extra='forbid')
     name: str = Field(min_length=1, max_length=200)
     benchmarks: list[DatasetMember] = Field(min_length=1, max_length=20)
@@ -376,9 +416,9 @@ def dataset_catalog(service, project):
         while True:
             page = service.page(collection, project, offset=offset, limit=100)
             for item in page['items']:
-                dataset = item if collection == 'evaluation-datasets' else evaluation_dataset(item)
+                dataset = item if collection == 'evaluation-datasets' else selected_dataset(service, project, item)
                 if dataset:
-                    records.setdefault(dataset['id'], dataset)
+                    records.setdefault(dataset['id'], dataset_evaluators(dataset, service, project))
             offset += len(page['items'])
             if not page['items'] or offset >= page['total']:
                 break
@@ -395,17 +435,17 @@ def list_evaluation_datasets(x_project_id: str = Header(min_length=1), service=D
 @router.get('/evaluation-datasets/{dataset_id}')
 def read_evaluation_dataset(dataset_id: str, x_project_id: str = Header(min_length=1), service=Depends(get_service)):
     try:
-        return public(service.storage.get('evaluation-datasets', x_project_id, dataset_id))
+        return public(dataset_evaluators(service.storage.get('evaluation-datasets', x_project_id, dataset_id), service, x_project_id))
     except NotFound:
         if not dataset_id.startswith('dataset-'):
             raise
     owner = dataset_id.removeprefix('dataset-')
     if service.is_archived(x_project_id, 'targets', owner):
         raise NotFound('Evaluation dataset not found')
-    dataset = evaluation_dataset(service.storage.get('targets', x_project_id, owner))
+    dataset = selected_dataset(service, x_project_id, service.storage.get('targets', x_project_id, owner))
     if not dataset or dataset['id'] != dataset_id:
         raise NotFound('Evaluation dataset not found')
-    return dataset
+    return public(dataset_evaluators(dataset, service, x_project_id))
 
 
 @router.post('/evaluation-datasets/{ident}')
@@ -422,10 +462,24 @@ def save_evaluation_dataset(ident: str, value: SaveEvaluationDataset, x_project_
     schemas = [service.dataset_version(x_project_id, ref['dataset_id'], ref['dataset_version']) for ref in refs]
     configured_benchmarks(config, schemas)
     from evaluation_backend.guardrail_runs import resolve_bindings
-    resolve_bindings(service, x_project_id, {'kind': 'GUARDRAIL'}, {'modelId': 'none'},
-                     [DatasetSelection(**ref) for ref in refs], schemas, config['guardrail_bindings'], validate_connection=False)
-    return public(service.storage.put('evaluation-datasets', x_project_id, ident, dataset,
-                                      create=value.revision is None, revision=value.revision))
+    if value.execution_mode == 'guardrail':
+        if any(member.evaluator is None for member in value.benchmarks):
+            raise HTTPException(422, 'Select a Guardrail evaluator for each benchmark')
+        resolve_bindings(service, x_project_id, {'kind': 'GUARDRAIL'}, {'modelId': 'none'},
+                         [DatasetSelection(**ref) for ref in refs], schemas, config['guardrail_bindings'], validate_connection=False)
+    else:
+        from evaluation_backend.scorer_selection import resolve_scorers
+        try:
+            for ref, schema in zip(refs, schemas):
+                if schema.get('evaluation_type') == 'guardrail':
+                    raise ValueError('Use a Guardrail dataset for direct Scan benchmarks')
+                resolve_scorers(ref['dataset_id'], schema, selection=value.scorer_selection,
+                                mode='installed', shared=value.scorer_ids, service=service, project=x_project_id)
+        except ValueError as error:
+            raise HTTPException(422, str(error)) from None
+    saved = service.storage.put('evaluation-datasets', x_project_id, ident, dataset,
+                                create=value.revision is None, revision=value.revision)
+    return public(dataset_evaluators(saved, service, x_project_id))
 
 
 @router.post('/targets/{ident}/configuration')
@@ -441,7 +495,7 @@ def save_configuration(ident:str, value:EvaluationConfiguration, x_project_id:st
         if dataset is None:
             raise HTTPException(422, 'Select an available dataset')
         settings = value.config.model_dump(exclude={'evaluation_dataset_id'})
-        settings.update(execution_mode='guardrail', scoring_mode='installed', scorer_selection='dataset')
+        settings.update(execution_mode=dataset.get('execution_mode', 'guardrail'), scoring_mode='installed', scorer_selection='dataset')
         normalized = runtime_config({'evaluation_config':settings, 'evaluation_dataset':dataset})
         config_value = TargetConfig.model_validate(normalized)
     else:
