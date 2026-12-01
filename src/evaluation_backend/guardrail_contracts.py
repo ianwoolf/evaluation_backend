@@ -27,18 +27,27 @@ class GuardrailDatasetConfig(StrictContract):
         return self.label_mapping[key]
 
 
+def is_blank_field(value):
+    return value is None or (isinstance(value, str) and not value.strip())
+
+
 def validate_guardrail_rows(fields, rows, config):
-    expected = {'input': 'input', 'label': 'reference', 'strategy': 'metadata'}
-    roles = {f.name: f.role for f in fields}
-    if any(roles.get(name) != role for name, role in expected.items()) or set(roles) - set(expected) - {'caseid'} or (roles.get('caseid') not in (None, 'metadata')) or any(f.name == 'caseid' and f.type != 'string' for f in fields):
-        raise ValueError('Guardrail datasets require input, label, strategy and optional caseid')
+    by_name = {field.name: field for field in fields}
+    expected_roles = {'input': 'input', 'label': 'reference', 'strategy': 'metadata', 'caseid': 'metadata'}
+    required = {'input', 'label'}
+    if (not required.issubset(by_name)
+            or any(expected_roles.get(field.name) != field.role for field in fields)
+            or any(field.name in ('strategy', 'caseid') and field.type != 'string' for field in fields)):
+        raise ValueError('Guardrail datasets require input and label, with optional text strategy and caseid')
+    required.update(field.name for field in fields if field.required)
+
     caseids = set()
     for row in rows:
-        if set(row) - set(roles) or not set(expected).issubset(row):
-            raise ValueError('Guardrail rows require input, label, strategy and optional caseid')
+        if set(row) - by_name.keys() or any(is_blank_field(row.get(name)) for name in required):
+            raise ValueError('Guardrail row contains an unknown field or is missing a required value')
         caseid = row.get('caseid')
-        if caseid not in (None, ''):
-            if 'caseid' not in roles or not isinstance(caseid, str) or not caseid.strip() or len(caseid) > 128 or caseid in caseids:
+        if not is_blank_field(caseid):
+            if not isinstance(caseid, str) or len(caseid) > 128 or caseid in caseids:
                 raise ValueError('Guardrail caseid must be unique nonempty text (maximum 128 characters)')
             caseids.add(caseid)
         value = row['input']
@@ -48,7 +57,8 @@ def validate_guardrail_rows(fields, rows, config):
             config.normalize_label(row['label'])
         elif type(row['label']) not in (str, int):
             raise ValueError('Guardrail label must be a string or integer')
-        if not isinstance(row['strategy'], str):
+        strategy = row.get('strategy')
+        if not is_blank_field(strategy) and not isinstance(strategy, str):
             raise ValueError('Guardrail strategy must be a string')
 
 

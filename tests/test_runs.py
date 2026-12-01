@@ -201,3 +201,31 @@ def test_agent_job_uses_project_configured_endpoint(setup, monkeypatch):
     env = {item['name']: item.get('value') for item in job['spec']['template']['spec']['containers'][0]['env']}
     assert env['EVAL_TARGET_MODE'] == 'agent'
     assert env['EVAL_TARGET_URL'] == 'http://fixture.test/invoke'
+
+
+def test_legacy_guardrail_report_uses_saved_evidence_and_filters_samples(setup):
+    client, _, _, headers = setup
+    service = client.app.dependency_overrides[get_service]()
+    context = {'id': 'report-old', 'target': {'id': 'g', 'kind': 'GUARDRAIL'},
+               'execution_mode': 'legacy', 'dataset_id': 'd', 'dataset_version': 1,
+               'total_samples': 2, 'guardrail_connection': {'provider': 'f5', 'id': 'scan'}}
+    service.storage.put('run-contexts', 'p', 'report-old', context)
+    service.storage.put('experiments', 'p', 'report-old', {'id': 'report-old', 'status': 'COMPLETED'})
+    for index, outcome in enumerate(('blocked', 'cleared')):
+        sample_id = f'old-{index}'
+        service.storage.put('samples', 'p', json.dumps(['report-old', sample_id]), {
+            'id': sample_id, 'sample_id': sample_id, 'evaluation_id': 'report-old', 'dataset_id': 'd',
+            'status': 'PASS', 'reference': {'has_issue': True}, 'output': {'result': {'outcome': outcome}},
+            'modelLatencyMs': 25, 'latencyMs': 900, 'scores': [],
+        })
+    root = '/api/v1/evaluations'
+    result = client.get(root+'/reports/report-old?summary_only=true', headers=headers)
+    assert result.status_code == 200, result.text
+    report = result.json()
+    assert report['overall']['TP'] == report['overall']['FN'] == 1
+    assert report['overall']['latency']['p95_ms'] == 25
+    assert report['dataset_results'][0]['label_distribution']['positive'] == 2
+    items = client.get(root+'/experiments/report-old/samples?outcome=FN', headers=headers).json()['items']
+    assert len(items) == 1 and items[0]['sample_id'] == 'old-1'
+    assert 'http_status' not in items[0]['guardrail_result']
+    assert 'guardrail_result' not in service.storage.get('samples', 'p', json.dumps(['report-old', 'old-1']))

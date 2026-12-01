@@ -24,9 +24,21 @@ def resolve_scorers(ident, content, *, selection, mode, shared, service=None, pr
             try:doc=service.storage.get('scorers',project,scorer_id)
             except NotFound:continue
             spec=next((v for v in doc['versions'] if str(v['version'])==str(config.get('version'))),None)
+            scan_classifier = config.get('contract') == 'guardrail_scan'
+            if scan_classifier:
+                from evaluation_backend.agent_evaluations import resource_type
+                if not spec or (spec.get('execution') or {}).get('engine') != 'git' or resource_type(
+                        service, project, 'evaluators', scorer_id)['target_type'] != 'guardrail':
+                    raise ValueError('A Scan classifier requires a published Guardrail Git evaluator')
+                fields = content.get('fields', [])
+                if not any(field['name'] == 'has_issue' and field['type'] == 'boolean'
+                           and field['role'] == 'reference' for field in fields):
+                    raise ValueError(f'Benchmark {ident} needs a boolean has_issue reference for the Scan classifier')
             if spec and spec.get('execution'):
                 if not doc.get('enabled',True):raise ValueError('Scorer is disabled: '+scorer_id)
                 configs[scorer_id]={'version':str(spec['version']),'threshold':spec['threshold'],'execution':deepcopy(spec['execution'])}
+                if scan_classifier:
+                    configs[scorer_id]['contract'] = 'guardrail_scan'
     if mode != 'mock' and scoring_enabled():
         from evaluation_backend.scorers import InstalledScorerLibrary
         InstalledScorerLibrary().get_scorers(Dataset(ident, content['name'], metadata), ids)

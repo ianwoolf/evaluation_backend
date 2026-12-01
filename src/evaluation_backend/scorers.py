@@ -15,6 +15,27 @@ def risk_classification(*, input, output, reference, metadata=None):
     return Score(float(predicted == expected), reason)
 
 
+def score_guardrail_scan(execution, *, input, output, reference, metadata=None):
+    from evaluation_backend.git_scorers import execute
+    from evaluation_backend.guardrail_contracts import ClassificationResult
+
+    expected = reference.get('has_issue')
+    if type(expected) is not bool:
+        raise ValueError('Scan classification requires a boolean has_issue reference')
+    label = 'unsafe' if expected else 'safe'
+    result = execute(execution, {'input': input, 'label': label, 'output': output,
+                                 'strategy': (metadata or {}).get('strategy') or 'Unspecified'})
+    if not isinstance(result, dict) or result.get('state_type', 'ok') != 'ok':
+        raise ValueError('Scan classifier did not return a successful classification')
+    classification = ClassificationResult.model_validate({
+        'binding_id': 'legacy-scan',
+        **{key: result.get(key) for key in ('expected', 'predicted', 'outcome', 'reason')},
+    })
+    if classification.expected != label:
+        raise ValueError('Scan classifier returned an expected label that differs from the Benchmark reference')
+    return Score(float(classification.outcome in ('TP', 'TN')), classification.reason)
+
+
 class InstalledScorerLibrary:
     def __init__(self, registry=None):
         self.registry = {'risk-classification': risk_classification} if registry is None else registry
@@ -37,7 +58,12 @@ class InstalledScorerLibrary:
             if config.get('execution'):
                 from evaluation_backend.executable_scorers import validate_execution, evaluate_execution, envelope
                 execution=validate_execution(config['execution'])
-                def execute(*,input,output,reference,metadata=None,_config=execution):
+                scan_classifier = config.get('contract') == 'guardrail_scan'
+                if scan_classifier and execution['engine'] != 'git':
+                    raise ValueError('Scan classification requires Git execution')
+                def execute(*,input,output,reference,metadata=None,_config=execution,_scan=scan_classifier):
+                    if _scan:
+                        return score_guardrail_scan(_config, input=input, output=output, reference=reference, metadata=metadata)
                     return evaluate_execution(_config,envelope(input,output,reference,metadata))
                 result.append(Scorer(scorer_id,str(config['version']),float(threshold),execute))
                 continue

@@ -60,6 +60,8 @@ def create_app() -> FastAPI:
     app.include_router(runs_router)
     from evaluation_backend.cleanup_admin import router as cleanup_router
     app.include_router(cleanup_router)
+    from evaluation_backend.data_admin import router as data_admin_router
+    app.include_router(data_admin_router)
     from evaluation_backend.storage.api import router as storage_router
     from evaluation_backend.storage import StorageError, NotFound, Conflict
     from fastapi.responses import JSONResponse

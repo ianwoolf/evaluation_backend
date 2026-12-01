@@ -97,7 +97,7 @@ class StoredExperiment:
                 event('sample.started', run_id=settings.evaluation_id, sample_id=result['id'])
                 try:
                     agent_mode = os.getenv('EVAL_TARGET_MODE') == 'agent'
-                    if os.getenv('EVAL_MODEL_ID') == 'none' and not agent_mode:
+                    if os.getenv('EVAL_MODEL_ID') == 'none' and not agent_mode and os.getenv('EVAL_USE_REGISTERED_SCAN') != 'true':
                         result['output'] = deepcopy(value)
                     else:
                         before = time.perf_counter()

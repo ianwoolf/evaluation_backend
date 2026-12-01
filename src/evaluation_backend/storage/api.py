@@ -99,6 +99,10 @@ def save_dataset(ident: str, value: DatasetDocument, x_project_id: str = Header(
         raise HTTPException(422, 'Dataset ID mismatch')
     if len(value.model_dump_json().encode()) > 8_000_000:
         raise HTTPException(413, 'Dataset exceeds 8 MB')
+    from evaluation_backend.agent_evaluations import resource_type
+    for content in (value.draft, *value.versions[-1:]):
+        if content.guardrail and resource_type(service, x_project_id, 'evaluators', content.guardrail.scorer_id)['target_type'] != 'guardrail':
+            raise HTTPException(422, 'Select a Guardrail evaluator for the Benchmark')
     return service.save_dataset(x_project_id, value)
 
 
@@ -188,7 +192,38 @@ def samples(ident: str, x_project_id: str = Header(min_length=1), offset: int = 
             raise HTTPException(422, 'Invalid sample column filters') from None
     if sort_by:
         filters['sort'] = (sort_by, sort_order)
+    context = legacy_guardrail_context(service, x_project_id, ident)
+    if context:
+        from evaluation_backend.guardrail_report import legacy_guardrail_evidence
+        from .legacy_sample_filters import matching_samples, sort_latency
+        special = {'strategy', 'outcome', 'binding_id', 'http_status', 'guardrail_latency'}
+        if special.intersection(filters) or special.intersection(filters.get('columns', {})) or sort_by == 'guardrail_latency':
+            projected = {key: filters.pop(key) for key in special if key in filters}
+            ordinary_columns = filters.pop('columns', {})
+            projected['columns'] = {key: ordinary_columns.pop(key) for key in special if key in ordinary_columns}
+            if ordinary_columns:
+                filters['columns'] = ordinary_columns
+            if sort_by == 'guardrail_latency':
+                filters.pop('sort', None)
+            rows = legacy_guardrail_evidence(context, service.report_samples(x_project_id, ident, filters))[1]
+            matching = matching_samples(rows, projected)
+            if sort_by == 'guardrail_latency':
+                matching = sort_latency(matching, sort_order)
+            page = [public(service.storage.get('samples', x_project_id, json.dumps([ident, row.get('sample_id') or row['id']])))
+                    for row in matching[offset:offset+limit]]
+            return {'items': legacy_guardrail_evidence(context, page)[1], 'total': len(matching)}
+        page = service.page('samples', x_project_id, filters=filters, offset=offset, limit=limit)
+        return {**page, 'items': legacy_guardrail_evidence(context, page['items'])[1]}
     return service.page('samples', x_project_id, filters=filters, offset=offset, limit=limit)
+
+
+def legacy_guardrail_context(service, project, ident):
+    from evaluation_backend.guardrail_report import is_legacy_guardrail
+    try:
+        context = service.storage.get('run-contexts', project, ident)
+    except NotFound:
+        return None
+    return context if is_legacy_guardrail(context) else None
 
 
 @router.get('/experiments/{ident}/samples/filter-options')
@@ -198,6 +233,16 @@ def sample_filter_options(ident: str, column: str, x_project_id: str = Header(mi
     from .sample_filters import COLUMNS
     if column not in COLUMNS:
         raise HTTPException(422, 'Unsupported sample filter column')
+    if column in ('strategy', 'outcome', 'http_status', 'guardrail_latency'):
+        context = legacy_guardrail_context(service, x_project_id, ident)
+        if context:
+            from evaluation_backend.guardrail_report import legacy_guardrail_evidence
+            from .legacy_sample_filters import values
+            rows = legacy_guardrail_evidence(context, service.report_samples(x_project_id, ident))[1]
+            options = sorted({value for row in rows if not dataset_id or row.get('dataset_id') == dataset_id
+                              for value in values(row, column)
+                              if search.casefold() in value.casefold() and (after is None or value > after)})
+            return {'items': options[:200], 'next_cursor': options[199] if len(options) > 200 else None}
     return service.storage.sample_filter_options(x_project_id, ident, column,
                                                 dataset_id=dataset_id, search=search, after=after)
 
@@ -232,9 +277,15 @@ def report(experiment_id: str, x_project_id: str = Header(min_length=1), offset:
     samples = {'items': [], 'total': len(rows)} if summary_only else service.page(
         'samples', x_project_id, filters={'evaluation_id': experiment_id}, offset=offset, limit=limit)
     from evaluation_backend.aspects import aspect_results
-    from evaluation_backend.guardrail_report import guardrail_report
+    from evaluation_backend.guardrail_report import guardrail_report, is_legacy_guardrail, legacy_guardrail_evidence
     from evaluation_backend.guardrail_metrics import latency_summary
-    guardrail = guardrail_report(context, rows)
+    if is_legacy_guardrail(context):
+        projected_context, projected_rows = legacy_guardrail_evidence(context, rows)
+        guardrail = guardrail_report(projected_context, projected_rows)
+        if samples['items']:
+            samples['items'] = legacy_guardrail_evidence(context, samples['items'])[1]
+    else:
+        guardrail = guardrail_report(context, rows)
     sample_latencies = []
     datasets = service.dataset_summary(experiment, context, rows, latencies=None if guardrail else sample_latencies)
     latency = guardrail['overall']['latency'] if guardrail else latency_summary(sample_latencies)

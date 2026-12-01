@@ -10,7 +10,7 @@ router = APIRouter(prefix='/api/v1/evaluations')
 
 
 def validate_uploaded_rows(content, binding):
-    from evaluation_backend.guardrail_contracts import GuardrailDatasetConfig, validate_guardrail_rows
+    from evaluation_backend.guardrail_contracts import GuardrailDatasetConfig, validate_guardrail_rows, is_blank_field
     from evaluation_backend.uploads import UploadError
     config = GuardrailDatasetConfig.model_validate({k: binding[k] for k in GuardrailDatasetConfig.model_fields})
     fields = [DatasetField.model_validate(field) for field in content['fields']]
@@ -21,7 +21,7 @@ def validate_uploaded_rows(content, binding):
         except ValueError as error:
             raise UploadError(f'Sample {index}: {error}') from None
         caseid = row.get('caseid')
-        if caseid not in (None, ''):
+        if not is_blank_field(caseid):
             if caseid in caseids:
                 raise UploadError(f'Sample {index}: duplicate caseid {caseid}')
             caseids.add(caseid)
@@ -49,6 +49,9 @@ def resolve_bindings(service, project, target, environment, selections, versions
             raise HTTPException(422, 'Configure a scorer and aspect for each dataset in Evaluation')
         try: validate_guardrail_rows(content.fields, content.rows, config)
         except ValueError as error: raise HTTPException(422, str(error)) from None
+        from evaluation_backend.agent_evaluations import resource_type
+        if resource_type(service, project, 'evaluators', config.scorer_id)['target_type'] != 'guardrail':
+            raise HTTPException(422, 'Select a Guardrail evaluator for direct Scan')
         if service.is_archived(project, 'scorers', config.scorer_id):
             raise HTTPException(422, 'Scorer is archived')
         doc = service.storage.get('scorers',project,config.scorer_id)
@@ -104,9 +107,9 @@ def detail(evaluation: str, authorization: str = Header(default=''),x_project_id
     if claims['project'] != x_project_id or claims['evaluation'] != evaluation:
         raise HTTPException(403, 'Run capability mismatch')
     context = service.storage.get('run-contexts',x_project_id,evaluation)
-    if context.get('execution_mode') != 'guardrail':
-        raise HTTPException(403, 'Not a Guardrail run')
     connection=context.get('guardrail_connection')
+    if context.get('execution_mode') != 'guardrail' and not (connection and context.get('target', {}).get('kind') == 'GUARDRAIL'):
+        raise HTTPException(403, 'Not a Guardrail run')
     if connection is None:
         from evaluation_backend.guardrail_registry import resolve
         connection=resolve(context['target'], service, x_project_id)
@@ -118,11 +121,12 @@ def detail(evaluation: str, authorization: str = Header(default=''),x_project_id
 @router.get('/guardrail-reports',dependencies=[Depends(authorize)])
 def reports(x_project_id:str=Header(min_length=1),service=Depends(get_service),config_id:str|None=None,config_version:int|None=None):
     from evaluation_backend.storage import NotFound
+    from evaluation_backend.guardrail_report import is_legacy_guardrail
     items=[];cursor=0
     while cursor<10000:
         page=service.storage.search('run-contexts',x_project_id,offset=cursor,limit=100)
         for context in page['items']:
-            if context.get('execution_mode')!='guardrail':continue
+            if context.get('execution_mode')!='guardrail' and not is_legacy_guardrail(context):continue
             evaluation_id=context.get('evaluation_config_id',context.get('target_id'))
             evaluation_version=context.get('evaluation_config_version',context.get('target',{}).get('version'))
             if config_id is not None and evaluation_id!=config_id:continue

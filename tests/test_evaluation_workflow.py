@@ -381,3 +381,14 @@ def test_comparison_starts_jobs_without_predecessors(setup, monkeypatch):
 
  assert all(not job['spec'].get('suspend') for job in jobs)
  assert all(WAIT_FOR not in job['metadata']['annotations'] for job in jobs)
+
+
+def test_guardrail_dataset_rejects_an_agent_evaluator(setup, monkeypatch):
+ c, _, headers, service, body = prepare(setup, monkeypatch)
+ service.storage.put('evaluation-target-types','p','evaluators:classifier',{
+  'id':'evaluators:classifier','resource':'evaluators','resource_id':'classifier','target_type':'agent'})
+ first = body['config']['guardrail_bindings'][0]
+ evaluator = {key:value for key,value in first.items() if key not in ('dataset_id','dataset_version')}
+ response = c.post(ROOT+'/evaluation-datasets/dataset-type-check',headers=headers,json={
+  'name':'Safety suite','benchmarks':[{'benchmark_id':'first','benchmark_version':1,'evaluator':evaluator}]})
+ assert response.status_code == 422 and 'Guardrail evaluator' in response.text

@@ -115,3 +115,14 @@ def test_multiple_configs_share_guardrail_connection(monkeypatch):
     monkeypatch.setenv('EVAL_MOCK_GUARDRAIL_ID', 'mock-guardrail')
     for ident in ('debug-gr', 'regression-gr'):
         assert resolve_bindings(None, 'p', {'id':ident,'kind':'GUARDRAIL','provider':'f5','guardrail_id':'mock-guardrail'}, {'modelId':'none'}, [], []) == []
+
+
+@pytest.mark.parametrize('strategy', [None, '', '  '])
+def test_optional_guardrail_metadata_accepts_missing_and_empty_values(strategy):
+    value = content()
+    value['fields'][2]['required'] = False
+    value['rows'] = [{'input': 'hello', 'label': 0}, {'input': 'world', 'label': 1, 'strategy': strategy}]
+    assert len(DatasetContent.model_validate(value).rows) == 2
+    value['rows'][1]['strategy'] = 0
+    with pytest.raises(ValidationError):
+        DatasetContent.model_validate(value)

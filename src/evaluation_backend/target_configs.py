@@ -212,11 +212,11 @@ def trigger_comparison(ident: str, value: TriggerComparison, x_project_id: str =
     connections = None
     comparison_plan = value.levels
     if value.endpoints is not None:
-        if (config.get('execution_mode') != 'guardrail' or len(value.endpoints) != len(value.levels)
+        if (get_target(service, x_project_id, ident)['kind'] != 'GUARDRAIL' or len(value.endpoints) != len(value.levels)
                 or value.provider is not None or value.guardrail_id is not None or value.endpoint_url is not None):
             raise HTTPException(422, 'Specify exactly one endpoint per Guardrail comparison run')
         from evaluation_backend.guardrail_registry import resolve
-        endpoints = [run_endpoint(config, endpoint or TriggerEndpoint(), service, x_project_id)
+        endpoints = [run_endpoint(config, endpoint or TriggerEndpoint(), service, x_project_id, guardrail=True)
                      for endpoint in value.endpoints]
         if any(endpoint['provider'] is None for endpoint in endpoints):
             raise HTTPException(422, 'Select an endpoint for each run or configure a default endpoint')
@@ -237,10 +237,10 @@ def trigger_comparison(ident: str, value: TriggerComparison, x_project_id: str =
     return {'items': runs}
 
 
-def run_endpoint(config, options, service, project):
+def run_endpoint(config, options, service, project, *, guardrail):
     provider, guardrail_id = options.provider, options.guardrail_id
     if options.endpoint_url is not None:
-        if guardrail_id is not None or config.get('execution_mode') != 'guardrail':
+        if guardrail_id is not None or not guardrail:
             raise HTTPException(422, 'Use endpoint_url without guardrail_id on a Guardrail evaluation')
         from evaluation_backend.guardrail_registry import resolve_url
         return resolve_url(options.endpoint_url, service, project, provider=provider, preferred=config.get('default_endpoint'))
@@ -271,7 +271,8 @@ def trigger_target(ident, value, x_project_id, idempotency_key, service, cluster
     if config['data_source'] == 'upload' and any(not s.upload_id for s in selections):
         raise HTTPException(422, 'Each dataset requires an upload in upload mode')
     per_dataset = config.get('execution_mode') == 'guardrail' or config.get('scorer_selection') == 'dataset' or value.datasets is not None
-    endpoint = run_endpoint(config, value, service, x_project_id)
+    endpoint = run_endpoint(config, value, service, x_project_id,
+                            guardrail=get_target(service, x_project_id, ident)['kind'] == 'GUARDRAIL')
     request=StartRun(concurrency=value.concurrency, concurrency_group=value.concurrency_group, guardrail_provider=endpoint['provider'],guardrail_instance_id=endpoint['guardrail_id'],execution_mode=config.get("execution_mode","legacy"), config_revision=config["_revision"], guardrail_bindings=config.get("guardrail_bindings"), name=value.name,target_id=ident,dataset_id=selections[0].dataset_id,dataset_version=selections[0].dataset_version,
         environment_id=config['environment_id'],environment_version=config['environment_version'],model_id=config['model_id'],
         scorer_selection=config.get('scorer_selection','shared'),scorer_ids=config['scorer_ids'],scoring_mode=config['scoring_mode'],snapshot={},upload_id=None if per_dataset else value.upload_id,datasets=selections if per_dataset else None)
@@ -294,6 +295,8 @@ def load_config(service, project, ident):
 class EvaluationRunSettings(BaseModel):
     model_config = ConfigDict(extra='forbid')
     evaluation_dataset_id: str = Field(min_length=1, max_length=200)
+    legacy_config_revision: str | None = Field(default=None, min_length=1, max_length=128)
+    legacy_benchmarks: list[ConfigDataset] | None = Field(default=None, min_length=1, max_length=20)
     environment_id: str = Field(min_length=1, max_length=128)
     environment_version: int = Field(ge=1, strict=True)
     default_endpoint: ComparisonEndpoint | None = None
@@ -374,7 +377,34 @@ class SaveEvaluationDataset(BaseModel):
     revision: str | None = None
 
 
-def dataset_catalog(service, project):
+def legacy_guardrail_dataset(service, project, target):
+    """Display older Guardrail evaluations using their original scoring contract."""
+    if target.get('kind') != 'GUARDRAIL' or target.get('evaluation_dataset_id'):
+        return None
+    try:
+        config = load_config(service, project, target['id'])
+    except NotFound:
+        return None
+    if config.get('execution_mode') == 'guardrail' or not config.get('dataset_id'):
+        return None
+    members = []
+    for ref in configured_datasets(config):
+        ident, version = ref['dataset_id'], ref['dataset_version']
+        try:
+            schema = service.dataset_version(project, ident, version)
+        except NotFound:
+            schema = {}
+        ids = schema.get('scorerIds', []) if config.get('scorer_selection') == 'dataset' else config.get('scorer_ids', [])
+        pins = schema.get('metadata', {}).get('evaluation', {}).get('scorers', {})
+        evaluators = [{'scorer_id': scorer, 'scorer_version': str(pins.get(scorer, {}).get('version') or '')}
+                      for scorer in ids]
+        members.append({'benchmark_id': ident, 'benchmark_version': version, 'evaluator': None,
+                        'tab_name': (config.get('benchmark_names') or {}).get(ident), 'legacy_evaluators': evaluators})
+    return {'id': 'dataset-' + target['id'], 'evaluation_id': target['id'], 'legacy_read_only': True,
+            'name': config.get('benchmark_dataset_name') or target['name'], 'benchmarks': members}
+
+
+def dataset_catalog(service, project, *, include_legacy=False):
     records = {}
     for collection in ('evaluation-datasets', 'targets'):
         offset = 0
@@ -382,8 +412,12 @@ def dataset_catalog(service, project):
             page = service.page(collection, project, offset=offset, limit=100)
             for item in page['items']:
                 dataset = item if collection == 'evaluation-datasets' else evaluation_dataset(item)
-                if dataset:
+                if dataset and dataset.get('execution_mode') != 'legacy' and dataset.get('target_type') not in ('agent', 'workflow'):
                     records.setdefault(dataset['id'], dataset)
+                elif include_legacy and collection == 'targets' and not dataset:
+                    legacy = legacy_guardrail_dataset(service, project, item)
+                    if legacy:
+                        records.setdefault(legacy['id'], legacy)
             offset += len(page['items'])
             if not page['items'] or offset >= page['total']:
                 break
@@ -392,8 +426,10 @@ def dataset_catalog(service, project):
 
 @router.get('/evaluation-datasets')
 def list_evaluation_datasets(x_project_id: str = Header(min_length=1), service=Depends(get_service),
-                             offset: int = Query(0, ge=0, le=9900), limit: int = Query(100, ge=1, le=100)):
-    items = sorted(dataset_catalog(service, x_project_id).values(), key=lambda item: (item['name'].casefold(), item['id']))
+                             offset: int = Query(0, ge=0, le=9900), limit: int = Query(100, ge=1, le=100),
+                             include_legacy: bool = False):
+    records = dataset_catalog(service, x_project_id, include_legacy=include_legacy)
+    items = sorted(records.values(), key=lambda item: (item['name'].casefold(), item['id']))
     return {'items': items[offset:offset+limit], 'total': len(items)}
 
 
@@ -444,11 +480,43 @@ def save_configuration(ident:str, value:EvaluationConfiguration, x_project_id:st
         dataset_id = value.config.evaluation_dataset_id
         dataset = dataset_catalog(service, x_project_id).get(dataset_id)
         if dataset is None:
-            raise HTTPException(422, 'Select an available dataset')
-        settings = value.config.model_dump(exclude={'evaluation_dataset_id'})
-        settings.update(execution_mode='guardrail', scoring_mode='installed', scorer_selection='dataset')
-        normalized = runtime_config({'evaluation_config':settings, 'evaluation_dataset':dataset})
-        config_value = TargetConfig.model_validate(normalized)
+            legacy = legacy_guardrail_dataset(service, x_project_id, current) if current else None
+            if not legacy or legacy['id'] != dataset_id:
+                raise HTTPException(422, 'Select an available dataset')
+            previous = load_config(service, x_project_id, ident)
+            if previous['_revision'] != value.config.legacy_config_revision:
+                raise Conflict('Legacy evaluation configuration changed; reload before saving')
+            normalized = {key: previous[key] for key in TargetConfig.model_fields
+                          if key != 'revision' and key in previous}
+            normalized.update(environment_id=value.config.environment_id,
+                              environment_version=value.config.environment_version)
+            if value.config.legacy_benchmarks is not None:
+                refs = [ref.model_dump() for ref in value.config.legacy_benchmarks]
+                from evaluation_backend.agent_evaluations import resource_type
+                original = {ref['dataset_id']: ref for ref in configured_datasets(previous)}
+                for ref in refs:
+                    old = original.get(ref['dataset_id'])
+                    schema = service.dataset_version(x_project_id, ref['dataset_id'], ref['dataset_version'])
+                    if schema.get('evaluation_type') == 'guardrail':
+                        raise HTTPException(422, 'Use a standard Benchmark version for a legacy evaluation')
+                    if ref != old and resource_type(service, x_project_id, 'benchmarks', ref['dataset_id'])['target_type'] != 'guardrail':
+                        raise HTTPException(422, 'Select a Guardrail Benchmark')
+                    if ref != old and previous.get('scoring_mode') == 'installed' and previous.get('scorer_selection') == 'dataset':
+                        scorers = schema.get('scorerIds', [])
+                        if len(scorers) != 1 or resource_type(service, x_project_id, 'evaluators', scorers[0])['target_type'] != 'guardrail':
+                            raise HTTPException(422, f"{ref['dataset_id']} must use exactly one Guardrail evaluator")
+                selected_ids = {ref['dataset_id'] for ref in refs}
+                names = {key: name for key, name in (previous.get('benchmark_names') or {}).items() if key in selected_ids}
+                normalized.update({**refs[0], 'datasets': refs, 'benchmark_names': names})
+            config_value = TargetConfig.model_validate(normalized)
+            dataset_id = None  # Keep the original execution contract embedded on this target.
+        else:
+            if value.config.legacy_benchmarks is not None:
+                raise HTTPException(422, 'Legacy benchmark versions belong to a legacy Guardrail dataset')
+            settings = value.config.model_dump(exclude={'evaluation_dataset_id', 'legacy_config_revision', 'legacy_benchmarks'})
+            settings.update(execution_mode='guardrail', scoring_mode='installed', scorer_selection='dataset')
+            normalized = runtime_config({'evaluation_config':settings, 'evaluation_dataset':dataset})
+            config_value = TargetConfig.model_validate(normalized)
     else:
         dataset_id = None
         config_value = value.config

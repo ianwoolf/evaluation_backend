@@ -65,3 +65,14 @@ def test_group_upload_read_is_scoped_to_members_and_expires(tmp_path, monkeypatc
     assert not list(tmp_path.glob('*.json'))
     with store.connect() as db:
         assert not db.execute('SELECT 1 FROM upload_group_claims').fetchall()
+
+
+@pytest.mark.parametrize('body', [b'question\nhello\n', b'question,rating\nhello\n', b'question,rating\nhello,  \n'])
+def test_optional_field_can_be_absent_or_blank_in_csv(body):
+    schema = {'fields': [
+        {'name': 'question', 'type': 'string', 'required': True},
+        {'name': 'rating', 'type': 'number', 'required': False},
+    ]}
+    assert parse_upload(body, 'cases.csv', schema) == [{'question': 'hello'}]
+    with pytest.raises(UploadError, match='column rating'):
+        parse_upload(b'question,rating\nhello,no\n', 'cases.csv', schema)

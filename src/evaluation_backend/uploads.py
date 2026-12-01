@@ -1,5 +1,6 @@
 """API-owned private temporary files; only metadata is stored in SQLite."""
 from evaluation_backend.observability import observed
+from evaluation_backend.guardrail_contracts import is_blank_field
 import csv
 import io
 import json
@@ -198,12 +199,13 @@ def _parse_rows(rows, schema):
     for number, cells in enumerate(rows, 2):
         if number > MAX_ROWS + 1: raise UploadError('Too many rows (maximum 10,000)')
         if not cells or all(c is None or c == '' for c in cells): continue
-        if len(cells) != len(header): raise UploadError(f'Row {number}: column count mismatch')
+        if len(cells) > len(header) or any(fields[name]['required'] for name in header[len(cells):]):
+            raise UploadError(f'Row {number}: column count mismatch')
         row = {}
         for name, raw in zip(header, cells):
             f = fields[name]
             try:
-                if raw is None or raw == '':
+                if raw is None or raw == '' or (not f['required'] and is_blank_field(raw)):
                     if f['required']: raise ValueError()
                     continue
                 kind = f['type']

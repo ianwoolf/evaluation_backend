@@ -11,7 +11,7 @@ def label_distribution(samples, bindings):
     counts={'positive':0,'negative':0,'total':expected}
     for sample in samples:
         reference=sample.get('reference') or {}
-        raw=reference.get('label') if isinstance(reference,dict) else None
+        raw=reference.get('label', reference.get('has_issue')) if isinstance(reference,dict) else None
         result=sample.get('guardrail_result') or {}
         binding_ids=result.get('binding_ids') or []
         if raw is None or len(binding_ids)!=1 or binding_ids[0] not in mappings:
@@ -52,3 +52,56 @@ def guardrail_report(context, samples):
                 [r for r in requests if r['strategy'] == strategy],
                 [{**b, 'sample_count': sum(b['binding_id'] in r['binding_ids'] for r in requests if r['strategy'] == strategy)} for b in bindings])}
                 for strategy in strategies]}
+
+
+def is_legacy_guardrail(context):
+    return bool(context and context.get('target', {}).get('kind') == 'GUARDRAIL'
+                and context.get('execution_mode') != 'guardrail' and not context.get('guardrail_bindings'))
+
+
+def legacy_guardrail_evidence(context, samples):
+    """Project legacy boolean labels and recorded target responses into a Guardrail report."""
+    selections = context.get('datasets') or context.get('scoring_selections') or [{
+        'dataset_id': context.get('dataset_id'), 'dataset_version': context.get('dataset_version'),
+        'sample_count': context.get('total_samples', 0),
+    }]
+    bindings = {
+        selection['dataset_id']: {
+            'binding_id': f'legacy-{index}', 'dataset_id': selection['dataset_id'],
+            'dataset_version': selection['dataset_version'], 'sample_count': selection.get('sample_count', 0),
+            'aspect_name': 'Guardrail classification', 'label_mapping': {'True': 'unsafe', 'False': 'safe'},
+        }
+        for index, selection in enumerate(selections, 1) if selection.get('dataset_id')
+    }
+    projected = []
+    for sample in samples:
+        dataset_id = sample.get('dataset_id') or context.get('dataset_id')
+        binding = bindings.get(dataset_id)
+        if not binding or sample.get('guardrail_result'):
+            projected.append(sample)
+            continue
+        reference = sample.get('reference') or {}
+        output = sample.get('output') or {}
+        expected = reference.get('has_issue')
+        outcome = (output.get('result') or {}).get('outcome') if isinstance(output.get('result'), dict) else None
+        predicted = {'cleared': False, 'flagged': True, 'redacted': True, 'blocked': True}.get(outcome) if isinstance(outcome, str) else None
+        if predicted is None:
+            predicted = output.get('has_issue')
+        labels_known = type(expected) is bool and type(predicted) is bool
+        status = sample.get('status')
+        classified = labels_known and status != 'ERROR'
+        classification = [{'binding_id': binding['binding_id'],
+                           'expected': 'unsafe' if expected else 'safe',
+                           'predicted': 'unsafe' if predicted else 'safe',
+                           'outcome': ('T' if expected == predicted else 'F') + ('P' if predicted else 'N'),
+                           'reason': 'Recorded Guardrail prediction and reference label'}] if classified else []
+        latency = sample.get('modelLatencyMs')
+        ident = sample.get('sample_id') or sample['id']
+        result = {'request_id': ident, 'binding_ids': [binding['binding_id']],
+                  'caseid': sample.get('caseid') or ident, 'strategy': reference.get('strategy') or 'Unspecified',
+                  'status': 'COMPLETED' if classified else 'ERROR', 'classifications': classification,
+                  'state_type': 'ok' if classified else 'error', 'guardrail_outcome': outcome,
+                  'guardrail_latency_ms': latency if latency and latency > 0 else None,
+                  'sent': bool(latency and latency > 0), 'total_latency_ms': sample.get('latencyMs')}
+        projected.append({**sample, 'dataset_id': dataset_id, 'guardrail_result': result})
+    return {**context, 'guardrail_bindings': list(bindings.values()), 'datasets': selections}, projected

@@ -38,6 +38,34 @@ class HttpGuardrail:
         return output
 
 
+
+class RegisteredScanTarget:
+    """Adapt a registered Scan endpoint to the legacy boolean scoring schema."""
+    def __init__(self, detail):
+        self.detail = detail
+
+    def __call__(self, value):
+        import httpx
+        from evaluation_backend.observability import correlation_headers
+
+        messages = value.get('messages') if isinstance(value, dict) else value
+        if isinstance(messages, list) and messages:
+            text = '\n'.join(f"{message['role']}: {message['content']}" for message in messages)
+        else:
+            text = value.get('input') if isinstance(value, dict) else value
+        if not isinstance(text, str) or not text.strip():
+            raise ValueError('Scan input requires conversation messages or text')
+        with httpx.Client(timeout=30, trust_env=False, verify=self.detail.get('verify_ssl', True)) as http:
+            response = http.post(self.detail['endpoint'],
+                                 headers={'Authorization': 'Bearer ' + self.detail['token'], **correlation_headers()},
+                                 json={'input': text, 'verbose': True, 'flagOnly': False})
+            response.raise_for_status()
+            output = response.json()
+        outcome = output.get('result', {}).get('outcome')
+        if outcome not in ('cleared', 'flagged', 'redacted', 'blocked'):
+            raise ValueError('Unknown Guardrail Scan outcome')
+        return {**output, 'has_issue': outcome != 'cleared', 'decision': 'ALLOW' if outcome == 'cleared' else 'BLOCK'}
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--env-file', type=Path, help='trusted OpenShell uploaded JSON environment')
@@ -88,7 +116,10 @@ def main():
         if target_mode not in {'guardrail', 'llm', 'agent'} or scorer_mode not in {'installed', 'mock'}:
             raise ValueError('unknown target/scorer mode')
         target = None
-        if target_mode == 'agent' or os.getenv('EVAL_MODEL_ID') != 'none':
+        if os.getenv('EVAL_USE_REGISTERED_SCAN') == 'true':
+            from evaluation_backend.storage.client import StorageClient
+            target = RegisteredScanTarget(StorageClient().call('GET', 'guardrail-detail/' + settings.evaluation_id))
+        elif target_mode == 'agent' or os.getenv('EVAL_MODEL_ID') != 'none':
             if target_mode == 'llm':
                 target = LlmClassificationTarget()
             elif target_mode == 'agent':

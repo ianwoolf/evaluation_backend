@@ -181,10 +181,10 @@ class EvaluationStorageService:
         return [{**{k: v for k, v in g.items() if k != 'sum'},
                  'average': g['sum'] / g['scored_samples']} for g in groups.values()]
 
-    def report_samples(self, project, evaluation_id):
+    def report_samples(self, project, evaluation_id, filters=None):
         samples = []
         while True:
-            page = self.storage.search('samples', project, filters={'evaluation_id': evaluation_id},
+            page = self.storage.search('samples', project, filters={**(filters or {}), 'evaluation_id': evaluation_id},
                                        offset=len(samples), limit=500, include_evidence=False)
             samples.extend(page['items'])
             if not page['items'] or len(samples) >= page['total']:

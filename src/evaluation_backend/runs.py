@@ -321,8 +321,12 @@ def start_run(request, x_project_id, idempotency_key, cluster, service, *, compa
         allowed = {(d['dataset_id'],d['dataset_version']) for d in configured_datasets(config)}
         requested = request.datasets or [DatasetSelection(dataset_id=request.dataset_id,dataset_version=request.dataset_version)]
         if len(requested)!=len(allowed) or {(s.dataset_id,s.dataset_version) for s in requested}!=allowed:raise HTTPException(422,'Use all datasets from the configured Evaluation version')
-        target={**target,'provider':request.guardrail_provider or target.get('provider'),'guardrail_id':request.guardrail_instance_id or target.get('guardrail_id')}
         request.guardrail_bindings = config.get('guardrail_bindings')
+    explicit_endpoint = request.guardrail_provider is not None or request.guardrail_instance_id is not None
+    if explicit_endpoint:
+        if target['kind'] != 'GUARDRAIL' or not request.guardrail_provider or not request.guardrail_instance_id:
+            raise HTTPException(422, 'Select both provider and endpoint for a Guardrail target')
+        target = {**target, 'provider': request.guardrail_provider, 'guardrail_id': request.guardrail_instance_id}
 
     selections = request.datasets or [DatasetSelection(dataset_id=request.dataset_id,
         dataset_version=request.dataset_version, upload_id=request.upload_id)]
@@ -334,6 +338,11 @@ def start_run(request, x_project_id, idempotency_key, cluster, service, *, compa
     version = versions[0]
     from evaluation_backend.scorer_selection import resolve_scorers
     guardrail_connection = None
+    if explicit_endpoint and request.execution_mode == 'legacy':
+        from evaluation_backend.guardrail_registry import resolve, credential
+        guardrail_connection = stored.get('guardrail_connection') if stored else (
+            connection if connection is not None else resolve(target, service, x_project_id))
+        credential()
     if request.execution_mode == 'guardrail':
         from evaluation_backend.guardrail_runs import resolve_bindings, validate_uploaded_rows
         from evaluation_backend.guardrail_registry import resolve, credential
@@ -352,6 +361,12 @@ def start_run(request, x_project_id, idempotency_key, cluster, service, *, compa
                     mode=request.scoring_mode, shared=request.scorer_ids, service=service, project=x_project_id) for selected, content in zip(selections, versions)])
     except ValueError as error:
         raise HTTPException(422, str(error)) from None
+    scan_classifier = any(
+        binding['scorer_metadata'].get('evaluation', {}).get('scorers', {}).get(ident, {}).get('contract') == 'guardrail_scan'
+        for binding in bindings for ident in binding['scorer_ids']
+    )
+    if scan_classifier and (target['kind'] != 'GUARDRAIL' or not guardrail_connection):
+        raise HTTPException(422, 'Select a registered Guardrail endpoint for the Python Scan classifier')
     dataset_records = []
     uploads = []
     from evaluation_backend.aspects import snapshot_scorers
@@ -469,6 +484,9 @@ def start_run(request, x_project_id, idempotency_key, cluster, service, *, compa
         container = job['spec']['template']['spec']['containers'][0]
         container['command'] = ['python', '-m', 'evaluation_backend.proxy_entrypoint', '--', 'python', '-m', 'evaluation_backend.guardrail_worker']
         container['env'].append({'name': 'EVAL_LLM_PROXY_ENABLED', 'value': 'false'})
+    elif context.get('guardrail_connection'):
+        env = job['spec']['template']['spec']['containers'][0]['env']
+        env.append({'name': 'EVAL_USE_REGISTERED_SCAN', 'value': 'true'})
     elif context.get('agent_url'):
         env = job['spec']['template']['spec']['containers'][0]['env']
         next(item for item in env if item['name'] == 'EVAL_TARGET_MODE')['value'] = 'agent'

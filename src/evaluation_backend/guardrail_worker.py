@@ -7,7 +7,7 @@ import httpx
 from evaluation_backend import tracing
 from evaluation_backend.observability import correlation_headers
 from evaluation_backend.storage.client import StorageClient
-from evaluation_backend.guardrail_contracts import ClassificationResult, GuardrailRequestResult
+from evaluation_backend.guardrail_contracts import ClassificationResult, GuardrailRequestResult, is_blank_field
 from evaluation_backend.observability import configure_logging, event, shutdown_logging
 
 
@@ -35,16 +35,21 @@ def request_error_reason(error, *, has_token):
 
 def execute_case(ident, di, ri, content, binding, row, http, detail):
     sample_id=f'dataset-{di:03d}-sample-{ri:08d}'
-    caseid=row.get('caseid') or f'row-{ri+1:08d}'
+    caseid = row.get('caseid')
+    if is_blank_field(caseid):
+        caseid = f'row-{ri+1:08d}'
+    strategy = row.get('strategy')
+    if is_blank_field(strategy):
+        strategy = 'Unspecified'
     with tracing.span('evaluation.request',{'evaluation.sample_id':sample_id,'evaluation.dataset_id':content['dataset_id'],'evaluation.binding_id':binding['binding_id']}) as request_span:
         started=time.perf_counter();stage='target'
         label=binding['label_mapping'][str(row['label'])]
         g={'request_id':sample_id,'row_id':str(ri),'caseid':caseid,'binding_ids':[binding['binding_id']],
-           'strategy':row['strategy'],'status':'ERROR','state_type':'error','sent':False,
+           'strategy':strategy,'status':'ERROR','state_type':'error','sent':False,
            'guardrail_latency_ms':0,'scorer_latency_ms':0,'total_latency_ms':0,
            'cost':{'amount':0,'currency':'USD','source':'mock','policy_version':'mock-v1'},'classifications':[]}
         sample={'id':sample_id,'caseid':caseid,'dataset_id':content['dataset_id'],'dataset_version':content['version'],
-            'input':{'input':row['input']},'reference':{'label':row['label'],'strategy':row['strategy']},
+            'input':{'input':row['input']},'reference':{'label':row['label'],'strategy':strategy},
             'output':{},'status':'ERROR','scores':[],'trace':[],'costUsd':0,'latencyMs':0,'error':None}
         event('guardrail.sample.started',run_id=ident,sample_id=sample_id)
         server_host = None
@@ -85,7 +90,7 @@ def execute_case(ident, di, ri, content, binding, row, http, detail):
                 from evaluation_backend.git_scorers import execute
                 try:
                     result=execute(binding['scorer_execution'],{'input':row['input'],'label':label,
-                        'strategy':row['strategy'],'caseid':caseid,'output':sample['output'],
+                        'strategy':strategy,'caseid':caseid,'output':sample['output'],
                         'target_response':target_response})
                 except Exception:
                     # Published evaluator versions are immutable. Older scripts do not

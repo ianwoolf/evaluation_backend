@@ -105,3 +105,152 @@ def test_workflow_types_are_project_scoped_and_validate_dataset_members(setup):
     assert saved.json()['target_type'] == 'workflow'
     assert client.get(V2 + '/target-types', headers={**headers, 'X-Project-ID': 'other'}).json()['items'] == []
     assert 'target_type' not in storage.get('datasets', 'p', 'd')
+
+
+def test_admin_migration_requires_preview_and_preserves_original_versions(setup, monkeypatch):
+    client, _, _, headers = setup
+    monkeypatch.setenv('EVAL_ADMIN_TOKEN', 'management-test-token')
+    storage = client.app.dependency_overrides[get_service]().storage
+    target = {'id': 'agent', 'name': 'Agent', 'kind': 'AGENT', 'version': 1}
+    storage.put('targets', 'p', 'agent', target)
+    config = {'id': 'agent', 'dataset_id': 'd', 'dataset_version': 1, 'environment_id': 'e',
+              'environment_version': 1, 'scoring_mode': 'installed', 'scorer_selection': 'dataset',
+              'data_source': 'published'}
+    storage.put('target-configs', 'p', 'agent', config)
+    original = storage.get('target-configs', 'p', 'agent')
+    content = storage.get('datasets', 'p', 'd')['versions'][0]
+    content.update(rows=[{'message': 'fixture'}], scorerIds=['rule'],
+                   metadata={'evaluation': {'scorers': {'rule': {'version': '1'}}}})
+    storage.put('datasets', 'p', 'd', {'id': 'd', 'draft': {'name': 'Fixture'}, 'versions': [content]})
+    storage.put('scorers', 'p', 'rule', {'id': 'rule', 'draft': {'name': 'Rule'}, 'versions': [
+        {'version': 1, 'threshold': 1, 'execution': {'engine': 'rule', 'operator': 'equals',
+         'actual': 'actual_output', 'literal': 'ok'}}]})
+
+    admin = ROOT + '/admin/data'
+    path = admin + '/migration/agent'
+    body = {'target_type': 'agent'}
+    assert client.post(path, json=body, headers=headers).status_code == 401
+    management = {**headers, 'Authorization': 'Bearer management-test-token'}
+    blocked = client.post(path, json=body, headers=management).json()
+    assert blocked['blockers']
+    for resource in ('benchmarks/d', 'evaluators/rule'):
+        assert client.post(admin + '/types/' + resource, json=body, headers=management).status_code == 200
+    rows = client.get(admin + '/benchmarks', headers=management).json()['items']
+    assert rows[0]['id'] == 'd' and rows[0]['target_type'] == 'agent'
+    plan = client.post(path, json=body, headers=management).json()
+    assert not plan['blockers'] and not plan['completed']
+    assert client.get(V2+'/datasets', headers=headers).json()['items'] == []
+    assert client.post(path, json={**body, 'preview': blocked['preview']}, headers=management).status_code == 409
+    for _ in range(2):
+        result = client.post(path, json={**body, 'preview': plan['preview']}, headers=management)
+        assert result.status_code == 200 and result.json()['completed'], result.text
+    saved, = client.get(V2+'/datasets', headers=headers).json()['items']
+    assert saved['benchmarks'] == [{'dataset_id': 'd', 'dataset_version': 1,
+                                    'evaluators': [{'scorer_id': 'rule', 'scorer_version': 1}]}]
+    assert storage.get('target-configs', 'p', 'agent') == original
+
+
+def test_guardrail_catalog_shows_legacy_config_and_excludes_agent_dataset(setup):
+    client, _, _, headers = setup
+    storage = client.app.dependency_overrides[get_service]().storage
+    storage.put('target-configs', 'p', 'g', {'id': 'g', 'dataset_id': 'd', 'dataset_version': 1,
+                                            'scorer_selection': 'shared', 'scorer_ids': ['rule']})
+    storage.put('evaluation-datasets', 'p', 'dataset-agent', {
+        'name': 'Agent', 'id': 'dataset-agent', 'execution_mode': 'legacy', 'benchmarks': []})
+    assert client.get(ROOT+'/evaluation-datasets', headers=headers).json()['items'] == []
+    row, = client.get(ROOT+'/evaluation-datasets?include_legacy=true', headers=headers).json()['items']
+    assert row['id'] == 'dataset-g' and row['legacy_read_only']
+    assert row['benchmarks'][0]['legacy_evaluators'] == [{'scorer_id': 'rule', 'scorer_version': ''}]
+    assert client.get(V2+'/datasets', headers=headers).json()['items'] == []
+
+
+def test_existing_guardrail_configuration_can_keep_legacy_dataset(setup):
+    client, _, _, headers = setup
+    storage = client.app.dependency_overrides[get_service]().storage
+    target = client.get(ROOT+'/targets/g', headers=headers).json()
+    revision = target.pop('revision')
+    original = {'id': 'g', 'dataset_id': 'd', 'dataset_version': 1, 'environment_id': 'e',
+                'environment_version': 1, 'execution_mode': 'legacy',
+                'scoring_mode': 'mock', 'scorer_ids': ['mock-score'], 'scorer_selection': 'shared'}
+    saved = storage.put('target-configs', 'p', 'g', original)
+    benchmark = storage.get('datasets', 'p', 'd')
+    benchmark['versions'].append({**benchmark['versions'][0], 'version': 2})
+    storage.put('datasets', 'p', 'd', benchmark)
+    storage.put('datasets', 'p', 'replacement', {**benchmark, 'id': 'replacement'})
+    request = {'target': target, 'revision': revision, 'config': {
+        'evaluation_dataset_id': 'dataset-g', 'legacy_config_revision': saved['_revision'],
+        'environment_id': 'e', 'environment_version': 1,
+        'legacy_benchmarks': [{'dataset_id': 'replacement', 'dataset_version': 2}]}}
+    result = client.post(ROOT+'/targets/g/configuration', headers=headers, json=request)
+    assert result.status_code == 200, result.text
+    config = result.json()['evaluation_config']
+    assert config['execution_mode'] == 'legacy'
+    assert config['scorer_ids'] == ['mock-score']
+    assert config['datasets'] == [{'dataset_id': 'replacement', 'dataset_version': 2}]
+    assert config['dataset_id'] == 'replacement'
+    assert 'evaluation_dataset_id' not in storage.get('targets', 'p', 'g')
+    assert storage.get('target-configs', 'p', 'g') == saved
+
+
+def test_legacy_guardrail_run_pins_selected_scan_endpoint(setup, monkeypatch):
+    client, cluster, _, headers = setup
+    monkeypatch.setenv('EVAL_MOCK_GUARDRAIL_ID', 'mock-guardrail')
+    storage = client.app.dependency_overrides[get_service]().storage
+    config = storage.put('target-configs', 'p', 'g', {
+        'id': 'g', 'dataset_id': 'd', 'dataset_version': 1, 'environment_id': 'e',
+        'environment_version': 1, 'model_id': 'glm-dev', 'scoring_mode': 'mock',
+        'scorer_ids': ['mock-score'], 'data_source': 'published',
+    })
+    response = client.post(ROOT+'/targets/g/runs', headers=headers, json={
+        'config_revision': config['_revision'], 'provider': 'f5', 'guardrail_id': 'mock-guardrail',
+    })
+    assert response.status_code == 200, response.text
+    context = storage.get('run-contexts', 'p', response.json()['experiment_id'])
+    assert context['execution_mode'] == 'legacy'
+    assert context['guardrail_connection']['provider'] == 'f5'
+    assert context['guardrail_connection']['id'] == 'mock-guardrail'
+    job, = cluster.saved.values()
+    env = job['spec']['template']['spec']['containers'][0]['env']
+    assert {'name': 'EVAL_USE_REGISTERED_SCAN', 'value': 'true'} in env
+
+
+def test_legacy_guardrail_python_scan_uses_pinned_script_and_boolean_reference(setup, monkeypatch):
+    from evaluation_backend import git_scorers
+    from evaluation_backend.experiment import Dataset
+    from evaluation_backend.scorers import InstalledScorerLibrary
+
+    client, _, _, headers = setup
+    monkeypatch.setenv('EVAL_MOCK_GUARDRAIL_ID', 'mock-guardrail')
+    storage = client.app.dependency_overrides[get_service]().storage
+    config = storage.put('target-configs', 'p', 'g', {
+        'id': 'g', 'dataset_id': 'd', 'dataset_version': 1, 'environment_id': 'e',
+        'environment_version': 1, 'model_id': 'glm-dev', 'scoring_mode': 'installed',
+        'scorer_selection': 'dataset', 'scorer_ids': [], 'data_source': 'published',
+    })
+    execution = {'engine':'git','repo_url':'https://example.test/scorer.git','script_path':'score.py',
+                 'commit':'a'*40,'timeout':30}
+    storage.put('scorers','p','python',{'id':'python','versions':[
+        {'name':'Python classifier','version':1,'threshold':.5,'execution':execution}]})
+    benchmark = storage.get('datasets','p','d')
+    benchmark['versions'][0].update(rows=[{'messages':[{'role':'user','content':'hello'}],'has_issue':True}],
+                                    scorerIds=['python'], metadata={'evaluation':{'scorers':{
+        'python':{'version':'1','contract':'guardrail_scan'}}}})
+    storage.put('datasets','p','d',benchmark)
+    path = ROOT+'/targets/g/runs'
+    body = {'config_revision':config['_revision']}
+    missing = client.post(path,headers=headers,json=body)
+    assert missing.status_code == 422 and 'registered Guardrail endpoint' in missing.text
+    run = client.post(path,headers=headers,json={**body,'provider':'f5','guardrail_id':'mock-guardrail'})
+    assert run.status_code == 200,run.text
+    context = storage.get('run-contexts','p',run.json()['experiment_id'])
+    scorer = InstalledScorerLibrary().get_scorers(Dataset('d','Benchmark',
+        context['datasets'][0]['scorer_metadata']),['python'])[0]
+    def execute(spec, evidence):
+        assert spec['commit'] == 'a'*40
+        assert evidence['label']=='unsafe'
+        assert evidence['output']['result']['outcome']=='cleared'
+        return {'expected':'unsafe','predicted':'safe','outcome':'FN','reason':'Scan cleared the sample'}
+    monkeypatch.setattr(git_scorers,'execute',execute)
+    score = scorer.evaluate(input={'messages':[]},output={'result':{'outcome':'cleared'}},
+                            reference={'has_issue':True})
+    assert score.value == 0
