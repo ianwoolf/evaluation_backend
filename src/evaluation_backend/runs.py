@@ -233,13 +233,15 @@ def start(request: StartRun, x_project_id: str = Header(min_length=1),
 
 
 @observed('evaluation.trigger', project_id='x_project_id')
-def start_run(request, x_project_id, idempotency_key, cluster, service, *, comparison_plan=None, group_index=None, connection=None):
+def start_run(request, x_project_id, idempotency_key, cluster, service, *, comparison_plan=None, group_index=None, connection=None, agent_plan=None):
     if request.datasets is not None and request.upload_id:
         raise HTTPException(422, 'Specify uploads per dataset')
     # Idempotency is checked before touching temporary content (which may already be deleted).
     request_data = request.model_dump()
     if comparison_plan is not None:
         request_data['comparison_plan'] = comparison_plan
+    if agent_plan is not None:
+        request_data['agent_plan'] = agent_plan
     for field in ('concurrency', 'concurrency_group'):
         if request_data[field] is None:
             del request_data[field]
@@ -281,6 +283,11 @@ def start_run(request, x_project_id, idempotency_key, cluster, service, *, compa
     if request.resources is not None and request.resources != resources:
         raise HTTPException(422, 'Resources must match the stored environment version')
     target = get_target(service, x_project_id, request.target_id)
+    if agent_plan is not None:
+        if target['kind'] != 'AGENT' or request.execution_mode != 'legacy':
+            raise HTTPException(422, 'Agent plans require an Agent target and standard execution')
+        if target['version'] != agent_plan['target_version']:
+            raise Conflict('Agent Target changed; reload before starting')
     agent_url = None
     if target['kind'] == 'AGENT':
         if request.execution_mode != 'legacy':
@@ -337,7 +344,11 @@ def start_run(request, x_project_id, idempotency_key, cluster, service, *, compa
     else:
         guardrail_bindings = []
     try:
-        bindings = ([{'scorer_ids': [b['scorer_id']], 'scorer_metadata': {'evaluation': {'scorers': {b['scorer_id']: {'version':str(b['scorer_version']), 'execution':b['scorer_execution']}}}}} for b in guardrail_bindings] if guardrail_bindings else [resolve_scorers(selected.dataset_id, content, selection=request.scorer_selection,
+        if agent_plan is not None:
+            from evaluation_backend.agent_evaluations import resolve_agent_bindings
+            bindings = resolve_agent_bindings(service, x_project_id, agent_plan['benchmarks'], versions)
+        else:
+            bindings = ([{'scorer_ids': [b['scorer_id']], 'scorer_metadata': {'evaluation': {'scorers': {b['scorer_id']: {'version':str(b['scorer_version']), 'execution':b['scorer_execution']}}}}} for b in guardrail_bindings] if guardrail_bindings else [resolve_scorers(selected.dataset_id, content, selection=request.scorer_selection,
                     mode=request.scoring_mode, shared=request.scorer_ids, service=service, project=x_project_id) for selected, content in zip(selections, versions)])
     except ValueError as error:
         raise HTTPException(422, str(error)) from None
@@ -400,6 +411,8 @@ def start_run(request, x_project_id, idempotency_key, cluster, service, *, compa
         context['agent_url'] = agent_url
     context['guardrail_bindings'] = guardrail_bindings
     context['scoring_selections'] = dataset_records
+    if agent_plan is not None:
+        context['agent_dataset'] = {'id': agent_plan['dataset_id'], 'revision': agent_plan['revision']}
     if request.datasets is not None or request.scorer_selection == 'dataset':
         context['datasets'] = dataset_records
     # Do not put caller-supplied rows or arbitrary snapshot data in Kubernetes annotations.
