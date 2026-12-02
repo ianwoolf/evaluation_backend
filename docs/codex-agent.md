@@ -65,10 +65,10 @@ is not used; `--base-url` selects the Responses provider. Keep these files priva
 and recreate them if temporary storage is cleared. The adapter must be running
 on the Mac for later UI-triggered runs to succeed.
 
-The API deployment registers `individual/codex-glm-refund-live` in
-`EVAL_AGENT_TARGETS` at `http://host.orb.internal:18094/invoke`, and maps the same
-project/target in `EVAL_AGENT_TARGET_SECRETS` to Secret `codex-agent-token` (key
-`token`). Secret values are injected into the worker, not stored in report snapshots.
+Under **Evaluation management → Agents → External agents**, register Target ID
+`codex-glm-refund-live` in project `individual` with endpoint
+`http://host.orb.internal:18094/invoke` and access Secret name
+`codex-agent-token` (key `token`). The worker receives the Secret value at runtime.
 The dataset is `codex-glm-refund-live-v1`; its environment allows 180 seconds per
 HTTP call while the adapter bounds Codex at 150 seconds and accepts one call at a
 time. Set concurrency to 1. The model catalog shown by the workbench uses `glm-dev`.
@@ -158,16 +158,13 @@ kubectl --context orbstack apply -f deploy/kubernetes/agent-runtime-rbac.yaml
 
 ### 3. 注册运行配置
 
-以下 JSON 只有公开配置和 Secret 名称，没有密钥值。服务端 profile 决定可用
-镜像、模型与凭据来源；浏览器不能任意指定镜像或凭据。
+进入 **Evaluation management → Agents → Managed Codex profiles**，新增或更新模型 ID
+`glm-dev`。填写镜像 `evaluation-codex-agent:my-release`、Provider model `glm-4.7`、
+Provider base URL `https://open.bigmodel.cn/api/v1`、Provider Secret name
+`codex-glm-provider` 和 Agent access Secret name `codex-agent-token`。CLI 版本可填写实际
+构建使用的版本，例如 `0.153.2`。保存后配置写入该项目的 Elasticsearch。
 
-```bash
-kubectl --context orbstack -n evaluation set env deployment/evaluation-api \
-  'EVAL_AGENT_RUNTIME_PROFILES={"glm-dev":{"image":"evaluation-codex-agent:my-release","model":"glm-4.7","base_url":"https://open.bigmodel.cn/api/v1","secret":"codex-glm-provider","access_secret":"codex-agent-token","cli_version":"0.153.2"}}'
-kubectl --context orbstack -n evaluation rollout status deployment/evaluation-api
-```
-
-命令会替换整个 profile 映射；若已有其他模型，先合并其条目。GLM 的 Codex
+GLM 的 Codex
 接入使用 Responses 协议，不能填 Chat Completions 的 `/api/coding/paas/v4`。
 `glm-dev` 是平台模型引用，`glm-4.7` 是实际请求的模型名。发布 Target 时会固定
 profile 快照，所以 profile 更新后，需要发布新 Agent/Target 版本并重启实例。

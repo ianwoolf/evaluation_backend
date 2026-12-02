@@ -106,7 +106,7 @@ def send_message(ident: str, cid: str, body: Message, x_project_id: str = Header
     # CAS reserves the turn before invoking: concurrent senders cannot lose or duplicate history.
     doc = service.storage.put('traces', x_project_id, cid, doc, revision=doc['_revision'])
     try:
-        p = t.get('runtime_profile') or profile(cfg)
+        p = t.get('runtime_profile') or profile(service, x_project_id, cfg)
         secret = cluster.call('GET', f"/api/v1/namespaces/{cluster.namespace}/secrets/{p.get('access_secret', 'codex-agent-token')}")
         token = base64.b64decode(secret['data']['token']).decode()
         with httpx.Client(trust_env=False, timeout=cfg.timeout_seconds + 15) as client:

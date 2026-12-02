@@ -40,12 +40,10 @@ def test_http_agent_uses_configured_timeout(monkeypatch):
     assert HttpAgentTarget('http://example.test/invoke')({})['actual_output'] == 'ok'
 
 
-def test_target_credentials_are_project_scoped_secret_references(monkeypatch):
-    from evaluation_backend.agent_credentials import target_secret_env
-    monkeypatch.setenv('EVAL_AGENT_TARGET_SECRETS', '{"individual":{"codex-refund":"codex-agent-token"}}')
-    assert target_secret_env('other', 'codex-refund') == []
-    assert target_secret_env('individual', 'other') == []
-    assert target_secret_env('individual', 'codex-refund') == [{
+def test_worker_uses_secret_reference_for_agent_credentials():
+    from evaluation_backend.agent_credentials import secret_env
+    assert secret_env(None) == []
+    assert secret_env('codex-agent-token') == [{
         'name': 'EVAL_TARGET_TOKEN', 'valueFrom': {'secretKeyRef': {'name': 'codex-agent-token', 'key': 'token'}}}]
 
 

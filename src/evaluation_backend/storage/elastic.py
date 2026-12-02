@@ -14,7 +14,7 @@ from . import Conflict, NotFound, StorageError
 
 HEAD_RECORD_TYPES = {'targets': 'target', 'scorers': 'scorer', 'archives': 'archive',
                      'evaluation-datasets': 'evaluation-dataset', 'agent-datasets': 'agent-dataset',
-                     'evaluation-target-types': 'evaluation-target-type', 'agent-evaluation-configs': 'agent-evaluation-config'}
+                     'agent-runtime-registries': 'agent-runtime-registry', 'evaluation-target-types': 'evaluation-target-type', 'agent-evaluation-configs': 'agent-evaluation-config'}
 COLLECTIONS = {'datasets', 'traces', 'scores', 'experiments', 'samples', 'run-contexts', 'environments', 'target-configs', 'guardrail-registries', *HEAD_RECORD_TYPES}
 
 

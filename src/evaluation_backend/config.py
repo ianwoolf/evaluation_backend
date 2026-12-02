@@ -12,7 +12,7 @@ def load_config(path=None):
         raise ValueError("configuration file does not exist")
     load_dotenv(selected, override=False)
     # Compose secrets are mounted files; Kubernetes may inject the same keys as env.
-    for key in ('EVAL_TRIGGER_TOKEN', 'EVAL_MODEL_RESOLVER_TOKEN', 'EVAL_ES_PASSWORD',
+    for key in ('EVAL_TRIGGER_TOKEN', 'EVAL_ADMIN_TOKEN', 'EVAL_MODEL_RESOLVER_TOKEN', 'EVAL_ES_PASSWORD',
                 'EVAL_ES_API_KEY', 'OTEL_EXPORTER_OTLP_LOGS_HEADERS'):
         path = os.getenv(key + '_FILE')
         if path:

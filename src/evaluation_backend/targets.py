@@ -53,12 +53,12 @@ def target_versions(current):
     return current.get('versions') or [version_snapshot(current)]
 
 
-def published_versions(current, record):
+def published_versions(service, project, current, record):
     history = target_versions(current)
     cfg = record.get('agent_config')
     if cfg:
         from evaluation_backend.target_runtime import profile
-        record['runtime_profile'] = dict(profile(AgentConfig.model_validate(cfg)))
+        record['runtime_profile'] = profile(service, project, AgentConfig.model_validate(cfg))
         for old in history:
             previous = old.get('agent_config')
             if previous and (previous['agent_id'], previous['agent_version']) == (cfg['agent_id'], cfg['agent_version']) and (previous != cfg or old.get('runtime_profile') != record['runtime_profile']):
@@ -110,7 +110,7 @@ def save_target(ident: str, value: SaveTarget, x_project_id: str = Header(min_le
         raise Conflict('Target version must increase when updating')
     configuration = {key: current[key] for key in ('evaluation_config', 'evaluation_dataset', 'evaluation_dataset_id') if current and key in current}
     record = {**value.model_dump(mode='json', exclude={'revision'}), **configuration}
-    record['versions'] = published_versions(current, record)
+    record['versions'] = published_versions(service, x_project_id, current, record)
     saved = service.storage.put('targets', x_project_id, ident, record,
                                 create=current is None, revision=value.revision)
     return with_evaluation_dataset(public(saved), service, x_project_id)

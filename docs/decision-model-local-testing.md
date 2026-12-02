@@ -27,12 +27,10 @@ Start the existing mock Guardrail with `EVAL_MOCK_GUARDRAIL_MODE=decision` and i
 
 ## HTTP Agent and Workflow
 
-Create an `AGENT` Target through the target catalog API. Configure its deployed address in the API environment, keyed by project and target ID.
+Create an `AGENT` Target with ID `refund-agent` through the target catalog. In
+**Evaluation management → Agents → External agents**, save its endpoint URL, for
+example `http://agent-fixture:8080/invoke`, under the same Target ID and project.
 
-```json
-{"individual":{"refund-agent":"http://agent-fixture:8080/invoke"}}
-```
+Use a standard run with a published dataset and installed scorer. The worker provides only `{"input":{...}}` to the endpoint. The endpoint returns `actual_output` and optional `tools_called`, `retrieval_context`, `trajectory` and `final_state`. For the refund example, return the fields in its `state` as the endpoint response. Evidence from the endpoint takes precedence over fixtures when the scorer reads runtime fields. Agent endpoints in Kubernetes must be reachable from the worker Pod.
 
-Set the JSON above as `EVAL_AGENT_TARGETS`. Use a standard run with a published dataset and installed scorer. The worker provides only `{"input":{...}}` to the endpoint. The endpoint returns `actual_output` and optional `tools_called`, `retrieval_context`, `trajectory` and `final_state`. For the refund example, return the fields in its `state` as the endpoint response. Evidence from the endpoint takes precedence over fixtures when the scorer reads runtime fields. Agent endpoints in Kubernetes must be reachable from the worker Pod.
-
-The initial delivery supports an HTTP wrapper. A Hermes-specific adapter, A2A lifecycle, real Jev/OpenAI/Liquid calls and provider comparison remain separate tasks.
+The HTTP example uses the standard Agent evidence envelope. See [Agent evaluation](agent-openshell.md) for the Hermes and A2A adapters.

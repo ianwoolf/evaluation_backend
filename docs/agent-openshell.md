@@ -1,6 +1,6 @@
 # Agent evaluation on OpenShell
 
-An evaluation has a target snapshot, a dataset version, and pinned scorers. The target can point to HTTP Agent / Workflow, Hermes Chat Completions, or A2A v0.3 JSON-RPC. Register endpoint URLs in the API deployment via `EVAL_AGENT_TARGETS`, keyed by project and target ID. The worker receives a server-owned endpoint. URLs may not embed credentials. The standalone worker also accepts `EVAL_TARGET_TOKEN` for authenticated testing.
+An evaluation has a target snapshot, a dataset version, and pinned scorers. The target can point to HTTP Agent / Workflow, Hermes Chat Completions, or A2A v0.3 JSON-RPC. Register endpoint URLs by Target ID in **Evaluation management → Agents → External agents** for the current project. The worker receives a server-owned endpoint. URLs may not embed credentials. The standalone worker also accepts `EVAL_TARGET_TOKEN` for authenticated testing.
 
 ## Evidence contract
 
@@ -46,7 +46,16 @@ The local trial used OpenShell 0.1.10 from `oci://quay.io/ai-openshell/charts/op
 
 ## Local fixture
 
-Deploy `deploy/kubernetes/agent-demo.yaml` with a current worker image, register its three endpoint URLs and run `scripts/seed_agent_demo.py` against the API. The three targets each run two synthetic cases with a mock Decision Scorer. The fixtures have no business side effects. HTTP and A2A return versioned tools, MCP and Skill declarations. Hermes fixture demonstrates final output scoring.
+Deploy `deploy/kubernetes/agent-demo.yaml` with the current worker image, then run
+`scripts/seed_agent_demo.py` against the API. In **Agents → External agents**, save
+the following addresses and leave the Access Secret name blank.
+
+| Target ID | Endpoint URL |
+| --- | --- |
+| `demo-agent-http` | `http://evaluation-agent-demo.evaluation.svc.cluster.local:8003/invoke` |
+| `demo-agent-hermes` | `http://evaluation-agent-demo.evaluation.svc.cluster.local:8003/v1/chat/completions` |
+| `demo-agent-a2a` | `http://evaluation-agent-demo.evaluation.svc.cluster.local:8003/a2a` |
+The three targets each run two synthetic cases with a mock Decision Scorer. The fixtures have no business side effects. HTTP and A2A return versioned tools, MCP and Skill declarations. Hermes fixture demonstrates final output scoring.
 
 - [OpenShell Kubernetes setup](https://docs.nvidia.com/openshell/latest/kubernetes/setup)
 - [Hermes API reference](https://hermes-agent.nousresearch.com/docs/user-guide/features/api-server)

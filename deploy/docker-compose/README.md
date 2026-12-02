@@ -11,6 +11,7 @@ API 将评测启动为独立 Docker 容器，内部仍包含 worker、collector 
 | API 参数、ES 地址/索引/证书开关 | config/backend.env（configs） | ConfigMap |
 | 模型地址/模型名/token_env 引用 | config/models.json（configs） | evaluation-model-registry ConfigMap |
 | target 测评配置 | ES 中的 target-configs 记录 | ES 中的 target-configs 记录 |
+| Agent endpoint、Secret 引用和托管 profile | 后台 Agents 按项目保存到 ES | 后台 Agents 按项目保存到 ES |
 | UI 参数、Nginx 上游 | UI 仓库 deploy/docker-compose/config（configs） | UI ConfigMap / 镜像配置 |
 | 内部签名、模型解析 token、模型 token、ES 密码/API key、OTel 认证头 | .secrets 文件（secrets） | evaluation-credentials Secret |
 
@@ -43,14 +44,14 @@ cp .env.example .env
 # Linux/WSL 必须设置为实际 socket 组，API 以非 root 用户访问 Docker。
 export DOCKER_GID=$(stat -c '%g' /var/run/docker.sock)
 printf '\nDOCKER_GID=%s\n' "$DOCKER_GID" >> .env
-docker pull ianwoolf/evaluation-worker:2.2
+docker compose build evaluation-api
+docker compose pull evaluation-es
 
 # 在应用镜像中执行初始化，不要求宿主机安装 Python。
 docker run --rm --user "$(id -u):$(id -g)" --workdir /deployment \
   -v "$PWD:/deployment" --entrypoint python \
-  ianwoolf/evaluation-worker:2.2 /deployment/init_secrets.py
+  evaluation-worker:agent-registry-20261203 /deployment/init_secrets.py
 
-docker compose pull
 docker compose up -d --no-build --wait
 ```
 
@@ -69,9 +70,47 @@ docker compose ps
 
 seed_demo.py 只创建缺失的 target、合成数据集、none 执行环境和 mock target 配置，不覆盖已有资源。
 
-默认使用已发布镜像，无需在部署机安装编译依赖。需要从源码构建时，可用
-`docker compose build evaluation-api` 替代拉取 worker 镜像；API 与动态 runner 必须使用同一镜像标签。
-已有 `.env` 需同步更新 EVAL_WORKER_IMAGE；它会覆盖 compose.yaml 的默认值。
+默认标签从当前源码构建。部署机已有导入的镜像时可跳过构建。使用远端镜像时，在
+`.env` 设置包含 Agents 管理功能的 `EVAL_WORKER_IMAGE`，然后运行 `docker compose pull`。
+API 与动态 runner 共用该标签。若自定义标签，上方初始化 Secret 的命令也使用相同标签。
+
+## 从纯 Guardrail 版本直接升级
+
+适用于已有的独立后端和前端 Compose 项目。升级前备份 ES，等待正在运行的测评完成，并保留原 Compose
+项目名、ES 与上传卷、项目 ID、Guardrail 配置和 `.secrets`。已有 ES v2 的部署复用原数据。若仍使用旧索引布局，
+先按[存储迁移文档](../../docs/storage-service.md)迁移。现有环境使用原来的 `.env`，只更新应用镜像标签。
+
+在后端 Compose 目录，把 `.env` 中的 `EVAL_WORKER_IMAGE` 改为 `evaluation-worker:agent-registry-20261203`
+或包含 Agents 功能的仓库镜像。然后更新 API，后续启动的 runner 自动使用同一镜像：
+
+```bash
+docker compose build evaluation-api
+docker compose up -d --no-deps --no-build --wait evaluation-api
+```
+
+在前端 `web/deploy/docker-compose` 目录，把 `.env` 中的 `EVAL_UI_IMAGE` 改为
+`evaluation-ui:agent-registry-20261203` 或对应仓库镜像，再更新前端：
+
+```bash
+docker compose build evaluation-ui
+docker compose up -d --no-deps --no-build --wait evaluation-ui
+```
+
+使用远端发布镜像时，将相应的 `docker compose build` 换为 `docker compose pull`。升级完成后，在同一项目
+确认历史报告、Benchmark 和 Evaluator 可见，再用现有 Provider、Endpoint 和数据集跑一次小规模 Guardrail
+测评。继续只使用 Guardrail 时，到这一步即可。
+
+### 启用 Agent 评测时
+
+访问 UI 的 `/<project>/evaluation/admin/cleanup`，用管理 token 解锁，打开 **Agents**。
+默认 standalone 部署的管理 token 来自后端 `.secrets/trigger_token`。在 **External agents** 中登记已有
+Target ID 与 Endpoint URL，直接保存到 ES。endpoint 须能从动态 runner 所在 Docker 网络访问。
+同网络的容器可用服务名，Docker Desktop 可用宿主机地址。容器内的 `localhost` 指向 runner 自己。
+
+Compose 可运行无需 Kubernetes Secret 的 HTTP、Hermes 和 A2A 外部 Agent。后台也能保存 Secret 引用与
+托管 profile。使用 Kubernetes Secret 的评测与托管 Codex 实例需在 Kubernetes 部署中执行。
+自定义 token 认证部署可通过 Compose Secret 和 `EVAL_ADMIN_TOKEN_FILE` 配置独立管理 token，用于
+新增或变更 Secret 绑定和托管 profile。详见 [Target 与运行配置](../../docs/target-runtime.md#operations)。
 
 ## runner 与持久化
 
@@ -93,7 +132,7 @@ seed_demo.py 只创建缺失的 target、合成数据集、none 执行环境和 
 联网机器分别构建 API/runner 和 UI，准备与目标架构一致的 ES 镜像；导出：
 
 ```bash
-docker save -o evaluation-images.tar ianwoolf/evaluation-worker:2.2 ianwoolf/evaluation-ui:2.2 docker.io/library/elasticsearch:8.19.23
+docker save -o evaluation-images.tar evaluation-worker:agent-registry-20261203 evaluation-ui:agent-registry-20261203 docker.io/library/elasticsearch:8.19.23
 ```
 
 离线机器 `docker load -i evaluation-images.tar`，然后按上面的初始化与
@@ -105,7 +144,7 @@ docker save -o evaluation-images.tar ianwoolf/evaluation-worker:2.2 ianwoolf/eva
 ```bash
 docker run --rm --user "$(id -u):$(id -g)" --workdir /deployment -v "$PWD:/deployment" \
   -v /private/models.json:/input/models.json:ro -e EVAL_MODEL_REGISTRY=/input/models.json \
-  --entrypoint python ianwoolf/evaluation-worker:2.2 /deployment/init_secrets.py
+  --entrypoint python evaluation-worker:agent-registry-20261203 /deployment/init_secrets.py
 ```
 
 只导入新的模型 token 键，不覆盖已有 token；轮换已有模型 token 请更新对应 Secret 文件。

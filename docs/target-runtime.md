@@ -67,17 +67,34 @@ remains blocked by the existing OrbStack supplemental-group feature limitation.
 
 ## Operations
 
-`EVAL_AGENT_RUNTIME_PROFILES` on the API maps `model_id` to image, model, base_url,
-provider Secret (`token` key), access Secret (`token` key), and CLI version. Images
-must be immutable releases; the local tags above are dedicated build versions.
-Apply `deploy/kubernetes/agent-runtime-rbac.yaml`. Its Secret read permission is
-restricted to the Agent access Secret; the Pod receives provider credentials via
-`secretKeyRef`. Existing API project authorization applies to management calls.
-The UI's workspace-mode toggle is not a security role system.
+Open `/<project>/evaluation/admin/cleanup` and select **Agents**. The page saves a
+project-specific configuration in Elasticsearch. **External agents** maps each
+Target ID to its endpoint URL and optional access Secret name. **Managed Codex
+profiles** map each model ID to its container image, provider model and base URL,
+provider Secret name, optional Agent access Secret name (default
+`codex-agent-token`), and optional CLI version. Use immutable image releases.
+
+For a Guardrail-only deployment, upgrade the API, worker and UI images while
+keeping the existing project and ES data. Add Agent settings in **Agents** when
+needed. Saving writes them directly to Elasticsearch. New external runs use the
+saved endpoint and Secret reference. Published managed Agents keep their profile
+snapshot until a new Agent version is published.
+
+Both Kubernetes and Docker Compose use the existing ES settings and indices.
+On standalone deployments the existing management token works. In token-auth
+deployments, adding or changing Agent Secret bindings or managed profiles
+requires a dedicated `EVAL_ADMIN_TOKEN` (or `EVAL_ADMIN_TOKEN_FILE`).
+
+Kubernetes supplies the actual credentials. Each named Secret needs a `token`
+key in the workload namespace. Managed Codex also needs an available image and
+the permissions in `deploy/kubernetes/agent-runtime-rbac.yaml`. When changing
+the access Secret name, allow the API to read that Secret for debug calls.
+Docker Compose supports external Agent endpoints reachable by the worker without
+a Kubernetes Secret. Managed Codex and Kubernetes Secret binding use Kubernetes.
 
 Build `deploy/Dockerfile.agent` with a context containing the verified official
 Codex Linux vendor tree at `vendor/` and `src/evaluation_backend/codex_agent.py`
-copied to `agent.py`. Use the node architecture. Update the API runtime profile,
+copied to `agent.py`. Use the node architecture. Update the runtime profile in the Agents tab,
 publish a new Agent/Target version, then stop/start from Target. The script
 `scripts/publish_managed_codex.py` migrates the existing GLM fixture while preserving
 its evaluation settings. Secrets are provisioned separately and never committed.

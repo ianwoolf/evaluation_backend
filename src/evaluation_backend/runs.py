@@ -289,17 +289,39 @@ def start_run(request, x_project_id, idempotency_key, cluster, service, *, compa
         if target['version'] != agent_plan['target_version']:
             raise Conflict('Agent Target changed; reload before starting')
     agent_url = None
+    agent_secret = None
     if target['kind'] == 'AGENT':
         if request.execution_mode != 'legacy':
             raise HTTPException(422, 'Agent targets require standard execution')
-        endpoints = json.loads(os.getenv('EVAL_AGENT_TARGETS', '{}'))
-        project_endpoints = endpoints.get(x_project_id) if isinstance(endpoints, dict) else None
-        agent_url = stored.get('agent_url') if stored else (
-            project_endpoints.get(request.target_id) if isinstance(project_endpoints, dict) else None
-        )
+        if stored:
+            target = stored.get('target', target)
         if target.get('agent_config'):
-            from evaluation_backend.target_runtime import managed_endpoint
+            from evaluation_backend.target_runtime import AgentConfig, managed_endpoint, profile
+            if cluster.namespace == 'docker':
+                raise HTTPException(422, 'Managed Agent instances require Kubernetes')
             agent_url = managed_endpoint(cluster, x_project_id, target)
+            if stored and 'agent_secret' in stored:
+                agent_secret = stored['agent_secret']
+            else:
+                runtime = target.get('runtime_profile') or profile(service, x_project_id, AgentConfig.model_validate(target['agent_config']))
+                agent_secret = runtime.get('access_secret', 'codex-agent-token')
+        elif stored:
+            agent_url = stored.get('agent_url')
+            if 'agent_secret' in stored:
+                agent_secret = stored['agent_secret']
+            else:
+                # Legacy retries can use an environment credential only with its original destination.
+                from evaluation_backend.agent_registry import environment_registry
+                legacy = environment_registry(x_project_id)
+                if legacy.targets.get(request.target_id) == agent_url:
+                    agent_secret = legacy.target_secrets.get(request.target_id)
+        else:
+            from evaluation_backend.agent_registry import read_registry
+            registry, _ = read_registry(service, x_project_id)
+            agent_url = registry.targets.get(request.target_id)
+            agent_secret = registry.target_secrets.get(request.target_id)
+        if agent_secret and cluster.namespace == 'docker':
+            raise HTTPException(422, 'Agent Secret references require Kubernetes')
         if not isinstance(agent_url, str):
             raise HTTPException(422, 'Agent endpoint is not configured for this project and target')
         from evaluation_backend.agent_target import HttpAgentTarget
@@ -424,6 +446,7 @@ def start_run(request, x_project_id, idempotency_key, cluster, service, *, compa
     context['execution_mode'] = request.execution_mode
     if agent_url is not None:
         context['agent_url'] = agent_url
+        context['agent_secret'] = agent_secret
     context['guardrail_bindings'] = guardrail_bindings
     context['scoring_selections'] = dataset_records
     if agent_plan is not None:
@@ -495,13 +518,8 @@ def start_run(request, x_project_id, idempotency_key, cluster, service, *, compa
             {'name': 'EVAL_AGENT_PROTOCOL', 'value': target.get('protocol') or 'http'},
             {'name': 'EVAL_AGENT_TIMEOUT_SECONDS', 'value': str(environment.get('timeoutSeconds', 120))},
         ])
-        from evaluation_backend.agent_credentials import target_secret_env
-        if target.get('agent_config'):
-            from evaluation_backend.target_runtime import AgentConfig, profile
-            runtime_profile = target.get('runtime_profile') or profile(AgentConfig.model_validate(target['agent_config']))
-            env.append({'name': 'EVAL_TARGET_TOKEN', 'valueFrom': {'secretKeyRef': {'name': runtime_profile.get('access_secret', 'codex-agent-token'), 'key': 'token'}}})
-        else:
-            env.extend(target_secret_env(x_project_id, request.target_id))
+        from evaluation_backend.agent_credentials import secret_env
+        env.extend(secret_env(context.get('agent_secret', agent_secret)))
     if context.get('runner_runtime', 'direct') == 'openshell':
         from evaluation_backend.k8s_job import configure_openshell
         configure_openshell(job, guardrail=request.execution_mode == 'guardrail')

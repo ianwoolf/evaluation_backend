@@ -21,8 +21,8 @@ spec:
           type: RuntimeDefault
       containers:
       - name: demo
-        image: evaluation-worker:agent-demo-local
-        imagePullPolicy: Never
+        image: evaluation-worker:agent-registry-20261203
+        imagePullPolicy: IfNotPresent
         command: [python, -m, uvicorn, evaluation_backend.agent_demo:app, --host, 0.0.0.0, --port, '8003']
         ports:
         - containerPort: 8003

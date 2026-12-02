@@ -1,11 +1,8 @@
-"""Server-owned per-target Secret references; never accept credentials from UI."""
-import json
-import os
+"""Inject a named Kubernetes Secret into an Agent evaluation worker."""
 import re
 
 
-def target_secret_env(project, target):
-    name = json.loads(os.getenv('EVAL_AGENT_TARGET_SECRETS', '{}')).get(project, {}).get(target)
+def secret_env(name):
     if name is None:
         return []
     if not isinstance(name, str) or len(name) > 253 or not re.fullmatch(r'[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?', name):

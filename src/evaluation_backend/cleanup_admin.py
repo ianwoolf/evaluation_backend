@@ -11,6 +11,7 @@ from evaluation_backend.observability import event
 from evaluation_backend.runs import TERMINAL_STATUSES, kube, owned, project_label
 from pydantic import BaseModel, ConfigDict, Field
 
+from evaluation_backend import agent_registry
 from evaluation_backend.guardrail_registry import REGISTRY_COLLECTION, REGISTRY_ID, Registry, stored_registry
 from evaluation_backend.storage import Conflict, NotFound
 from evaluation_backend.storage.service import get_service
@@ -52,6 +53,40 @@ def save_guardrail_registry(update: GuardrailRegistryUpdate, x_project_id: str =
                                  create=create, revision=None if create else revision)
     event('evaluation.admin.guardrail_registry.saved', project_id=x_project_id)
     return {'registry': value, 'revision': record['_revision']}
+
+
+class AgentRegistryUpdate(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    revision: str = Field(min_length=1, max_length=128)
+    registry: agent_registry.AgentRegistry
+
+
+@router.get('/agent-registry')
+def get_agent_registry(x_project_id: str = Header(min_length=1), service=Depends(get_service)):
+    registry, revision = agent_registry.read_registry(service, x_project_id)
+    return {'registry': registry.payload(), 'revision': revision,
+            'source': 'environment' if revision.startswith('bootstrap:') else 'es'}
+
+
+@router.put('/agent-registry')
+def save_agent_registry(update: AgentRegistryUpdate, x_project_id: str = Header(min_length=1),
+                        service=Depends(get_service)):
+    current, revision = agent_registry.read_registry(service, x_project_id)
+    if revision != update.revision:
+        raise Conflict('Agent configuration changed. Reload before saving.')
+    admin_token = os.getenv('EVAL_ADMIN_TOKEN')
+    # In standalone mode ordinary trigger requests need no token. The deployment
+    # token is already the privileged management credential (and worker signing key).
+    if (os.getenv('EVAL_AUTH_MODE', 'token') == 'token'
+            and update.registry.introduces_privileged_config(current)
+            and (not admin_token or hmac.compare_digest(admin_token, os.getenv('EVAL_TRIGGER_TOKEN', '')))):
+        raise HTTPException(403, 'Changing Agent Secret bindings or managed runtime profiles requires a dedicated EVAL_ADMIN_TOKEN')
+    create = revision.startswith('bootstrap:')
+    value = update.registry.payload()
+    record = service.storage.put(agent_registry.COLLECTION, x_project_id, agent_registry.REGISTRY_ID,
+                                 {'registry': value}, create=create, revision=None if create else revision)
+    event('evaluation.admin.agent_registry.saved', project_id=x_project_id)
+    return {'registry': value, 'revision': record['_revision'], 'source': 'es'}
 
 
 def job_status(job):

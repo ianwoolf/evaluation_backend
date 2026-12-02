@@ -2,12 +2,12 @@
 import base64
 import hashlib
 import json
-import os
 from pathlib import PurePosixPath
 
 import httpx
 from fastapi import APIRouter, Depends, Header, HTTPException
 from pydantic import BaseModel, ConfigDict, Field, model_validator
+from evaluation_backend.agent_registry import read_registry
 from evaluation_backend.agent_target import Identifier
 from evaluation_backend.runs import authorize, kube
 from evaluation_backend.storage.service import get_service
@@ -53,15 +53,12 @@ def runtime_name(project, ident):
     return 'agent-' + hashlib.sha256((project + '\0' + ident).encode()).hexdigest()[:24]
 
 
-def profiles():
-    return json.loads(os.getenv('EVAL_AGENT_RUNTIME_PROFILES', '{}'))
-
-
-def profile(config):
-    value = profiles().get(config.model_id)
-    if not value:
+def profile(service, project, config):
+    registry, _ = read_registry(service, project)
+    value = registry.runtime_profiles.get(config.model_id)
+    if value is None:
         raise HTTPException(422, 'This model has no managed Codex runtime profile')
-    return value
+    return value.model_dump(exclude_unset=True, exclude_none=True)
 
 
 def build_runtime(project, ident, version, config, p, namespace='evaluation'):
@@ -138,8 +135,10 @@ def state(cluster, project, t):
 
 
 @router.get('/agent-runtime-profiles')
-def public_profiles():
-    return {'items': [{'model_id': key, 'model': p['model'], 'runtime': 'codex'} for key, p in profiles().items()]}
+def public_profiles(x_project_id: str = Header(min_length=1), service=Depends(get_service)):
+    registry, _ = read_registry(service, x_project_id)
+    return {'items': [{'model_id': key, 'model': value.model, 'runtime': 'codex'}
+                      for key, value in registry.runtime_profiles.items()]}
 
 
 @router.get('/targets/{ident}/instance')
@@ -159,6 +158,8 @@ def start_instance(ident: str, body: StartInstance, x_project_id: str = Header()
         raise HTTPException(409, 'Target changed; reload before starting')
     if not t.get('agent_config'):
         raise HTTPException(422, 'External Targets cannot be started here')
+    if cluster.namespace == 'docker':
+        raise HTTPException(422, 'Managed Agent instances require Kubernetes')
     current = state(cluster, x_project_id, t)
     if current['status'] != 'Stopped':
         if current['status'] == 'Stopping':
@@ -167,7 +168,7 @@ def start_instance(ident: str, body: StartInstance, x_project_id: str = Header()
             raise HTTPException(409, 'Stop the previous instance before starting this version')
         return current
     cfg = AgentConfig.model_validate(t['agent_config'])
-    d, s = build_runtime(x_project_id, ident, t['version'], cfg, t.get('runtime_profile') or profile(cfg), cluster.namespace)
+    d, s = build_runtime(x_project_id, ident, t['version'], cfg, t.get('runtime_profile') or profile(service, x_project_id, cfg), cluster.namespace)
     dp, sp = paths(cluster, x_project_id, ident)
     existing = owned_resource(cluster, sp, x_project_id, ident)
     if existing is None:
@@ -226,7 +227,7 @@ def invoke_instance(ident: str, body: DebugInput, x_project_id: str = Header(), 
         raise HTTPException(422, 'Debug invocation is available for managed Codex Targets')
     url = managed_endpoint(cluster, x_project_id, t)
     cfg = AgentConfig.model_validate(t['agent_config'])
-    p = t.get('runtime_profile') or profile(cfg)
+    p = t.get('runtime_profile') or profile(service, x_project_id, cfg)
     secret = cluster.call('GET', f"/api/v1/namespaces/{cluster.namespace}/secrets/{p.get('access_secret', 'codex-agent-token')}")
     token = base64.b64decode(secret['data']['token']).decode()
     try:

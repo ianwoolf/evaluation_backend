@@ -1,4 +1,4 @@
-# Evaluation backend：新电脑 Kubernetes 部署
+# Evaluation backend 部署
 
 当前按部署平台分目录：
 
@@ -7,11 +7,13 @@
 | Docker Compose | [docker-compose/README.md](docker-compose/README.md) | 独立 Docker 容器，无 Kubernetes 依赖 |
 | Kubernetes | [kubernetes/README.md](kubernetes/README.md) | K8s Job |
 
-新的 K8s 活动配置仅用 `evaluation-credentials` 保存凭据，模型和绑定 JSON 放 ConfigMap。
-当前应用镜像标签为 `evaluation-worker:deploy-v2`。下文旧标签仅用于历史完整平台部署。
+当前独立部署从源码构建 `evaluation-worker:agent-registry-20261203`，前端与后端需同步更新。
+常规凭据由部署提供，Agent endpoint、Secret 引用和托管 profile 在后台 **Agents** 中按项目保存到 ES。
+从纯 Guardrail 版本直接升级见 [Kubernetes](kubernetes/README.md#从纯-guardrail-版本直接升级)和
+[Docker Compose](docker-compose/README.md#从纯-guardrail-版本直接升级)。
 
 当前默认是单用户精简部署：`services.yaml` 使用 `EVAL_AUTH_MODE=none`，镜像为
-`evaluation-worker:standalone`；主工程 UI 使用 `web/deploy/kubernetes/evaluation-ui.yaml`。
+`evaluation-worker:agent-registry-20261203`；主工程 UI 使用 `web/deploy/kubernetes/evaluation-ui.yaml`。
 不需要 Control API 或 PostgreSQL。完整步骤优先参考主工程 `web/deploy/STANDALONE.md`。
 下文保留旧全功能部署/已发布镜像说明，旧标签不包含最新精简模式，应从当前源码构建。
 
@@ -22,7 +24,7 @@
 全套 UI/PostgreSQL 步骤见主工程 web/deploy/README.md；runner 说明见
 [runner/deploy/README.md](../runner/deploy/README.md)。
 
-当前架构：Control API → evaluation-api → K8s Job（worker + collector + 可选 LLM proxy）。
+历史全功能部署架构：Control API → evaluation-api → K8s Job（worker + collector + 可选 LLM proxy）。
 ES 存储 dataset、environment、target Config、run context、sample、score、trace；
 PostgreSQL 仅供 Control API。无需部署 Langfuse、OpenShell Gateway 或独立 OTel Collector。
 
@@ -32,8 +34,9 @@ PostgreSQL 仅供 Control API。无需部署 Langfuse、OpenShell Gateway 或独
 |---|---|
 | kubernetes/services.yaml | Namespace、runtime ConfigMap、API Deployment/Service、API/worker ServiceAccount、Job RBAC |
 | kubernetes/elasticsearch.yaml | ES 8.18.1，单节点、5Gi PVC、512Mi JVM heap、2Gi 内存上限 |
+| kubernetes/agent-runtime-rbac.yaml | 可选，允许 API 管理托管 Codex 实例及读取指定 Access Secret |
 | kubernetes/uploads.yaml | API 专用 1Gi PVC，默认 StorageClass |
-| kubernetes/render_secrets.py | 从私有配置生成 models / trigger / runner 三个 Secret |
+| kubernetes/render_secrets.py | 从私有配置生成模型 ConfigMap 和 evaluation-credentials Secret |
 | kubernetes/import-local-image.sh | Docker Desktop kind / 标准 kind 镜像导入 |
 | examples/ | 无真实数据、无真实密钥的初始化示例 |
 | kubernetes/otel-collector-config.yaml | 未启用的外部 Collector 示例；不是可直接 apply 的 K8s 资源 |
@@ -41,7 +44,11 @@ PostgreSQL 仅供 Control API。无需部署 Langfuse、OpenShell Gateway 或独
 不要 kubectl apply -f 整个目录。API 单副本、Recreate，使用 RWO PVC + SQLite 管理临时上传；
 不能直接扩成多副本。K8s API RBAC 只允许本 namespace 内创建/读取 Job 和读取 Pod/log。
 
-## 1. 镜像和节点
+## 历史部署步骤
+
+以下命令对应旧全功能平台。当前安装和升级按上方平台入口执行。
+
+### 1. 镜像和节点
 
 ```bash
 docker build -f Dockerfile.worker -t ianwoolf/evaluation-worker:20261025-env-v1 .
@@ -56,7 +63,7 @@ EVAL_WORKER_IMAGE 与 imagePullPolicy（清单及动态 Job 均为 IfNotPresent�
 ES imagePullPolicy 也应对应调整。ARM/x86 目标架构必须匹配。
 离线可用 docker save/load；新电脑无需重新拉源代码构建，但仍需要本目录清单和初始化资料。
 
-## 2. 私有配置与 Secret
+### 2. 私有配置与 Secret
 
 准备 Python 环境（用于渲染 Secret）：
 ```bash
@@ -83,7 +90,7 @@ PYTHONPATH=src python deploy/kubernetes/render_secrets.py --config /absolute/pri
 evaluation-trigger 同时被 UI Control API 引用；模型供应商 token 仅放 evaluation-models，
 Job 不应直接挂载 models.json。每个运行的 EVAL_STORAGE_TOKEN 由 API 签发并限定 project/run。
 
-## 3. 部署
+### 3. 部署
 
 确认 kubectl current-context 是目标集群、默认 StorageClass 可用。没有默认类时修改 ES
 volumeClaimTemplates 和 uploads.yaml 为实际类名；不要沿用旧电脑的 standard。
@@ -105,7 +112,7 @@ services.yaml 中：
 - 临时 CSV/XLSX 上传由 API 验证 schema；终态/过期清理，不挂载到 worker。
 - 单节点 ES 为开发配置，不开放宿主机端口；有网络共享需求应另配认证/TLS及访问控制。
 
-## 4. 初始化 dataset / Environment / target Config
+### 4. 初始化 dataset / Environment / target Config
 
 这些业务数据在 ES 中；部署 YAML 不会自动生成。examples 提供两个合成样本，
 兼容手动上传字段 messages（JSON）、has_issue（boolean reference）、category（metadata）。
@@ -137,7 +144,7 @@ UI 中 Trigger 名称可留空，后端使用 target+当前时间；upload 模�
 Config 只存模式与 schema 版本，不存文件。详细 API 见
 [环境和 target](../docs/environments-targets.md)、[临时数据](../docs/temporary-datasets.md)。
 
-## 5. 验收、日志、迁移
+### 5. 验收、日志、迁移
 
 ```bash
 curl --fail http://127.0.0.1:18001/health

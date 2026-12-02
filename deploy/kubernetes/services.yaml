@@ -57,11 +57,12 @@ data:
   EVAL_AUTH_MODE: none
   EVAL_DEFAULT_PROJECT_ID: individual
   EVAL_EXECUTION_BACKEND: kubernetes
+  # Agent endpoints, Secret references and Codex profiles are managed in Elasticsearch.
   EVAL_MODEL_REGISTRY: /config/models.json
   EVAL_GIT_SSH_SECRET_NAME: evaluation-git-ssh
   EVAL_GIT_SSH_SECRET_KEY: ssh-privatekey
   EVAL_GIT_SSH_KNOWN_HOSTS_CONFIGMAP: evaluation-git-known-hosts
-  EVAL_WORKER_IMAGE: evaluation-worker:guardrail-tls-20261109
+  EVAL_WORKER_IMAGE: evaluation-worker:agent-registry-20261203
   EVAL_UPLOAD_DIR: /uploads
   EVAL_CONTENT_POLICY: '{"input":"retain","response":"retain","reference":"retain"}'
 ---
@@ -105,7 +106,7 @@ spec:
           type: RuntimeDefault
       containers:
       - name: api
-        image: evaluation-worker:guardrail-tls-20261109
+        image: evaluation-worker:agent-registry-20261203
         imagePullPolicy: IfNotPresent
         command:
         - python
