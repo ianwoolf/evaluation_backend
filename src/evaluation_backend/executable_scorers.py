@@ -47,6 +47,14 @@ class Judge(BaseModel):
                 if not PATH.fullmatch(p) or p.split('.')[0] not in self.inputs:raise ValueError('Placeholder must reference a selected input')
         elif bool(self.criteria.strip())==bool(self.steps):raise ValueError('G-Eval requires criteria OR steps')
         return self
+class RefundMetricExecution(BaseModel):
+    """DeepEval owns its question set and scoring equation in these modes."""
+    model_config = ConfigDict(extra='forbid')
+    engine: Literal['decision']
+    metric: Literal['refund_answer_relevancy']
+    eval_mode: Literal['system_one', 'hybrid']
+
+
 class DecisionExecution(BaseModel):
     model_config = ConfigDict(extra='forbid')
     engine: Literal['decision']
@@ -77,6 +85,8 @@ class InsufficientDecisionEvidence(ValueError):
 
 
 def validate_execution(value):
+    if value.get('engine') == 'decision' and 'eval_mode' in value:
+        return RefundMetricExecution.model_validate(value).model_dump()
     if value.get('engine') == 'git':
         from evaluation_backend.git_scorers import GitExecution
         return GitExecution.model_validate(value).model_dump()
@@ -117,6 +127,11 @@ def evaluate_execution(config,envelope,judge=judge_complete):
         if not isinstance(value,dict) or type(value.get('score')) not in (int,float) or not math.isfinite(value['score']) or not 0 <= value['score'] <= 1 or not isinstance(value.get('reason'),str):
             raise ValueError('Git scorer must return score in [0,1] and reason')
         return Score(float(value['score']),value['reason'][:8000])
+    if config.get('engine') == 'decision' and 'eval_mode' in config:
+        c = RefundMetricExecution.model_validate(config)
+        from evaluation_backend.refund_modes import measure_refund
+        decision = measure_refund(envelope, c.eval_mode)
+        return Score(decision['score'], decision['reason'], source='mock', decision=decision)
     c=ADAPTER.validate_python(config)
     if isinstance(c, DecisionExecution):
         state = {key: envelope[key] for key in c.inputs if key in envelope}

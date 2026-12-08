@@ -28,7 +28,7 @@ API 使用单副本 + Recreate，避免本地 RWO 上传卷并行挂载。Worker
 Environment 版本读取，requests=limits。API 创建的测评 Job 无总运行时限，结束后保留 2 小时，失败不自动重试。
 Langfuse Compose 可为历史数据保留，但不属于当前部署依赖。`otel-collector-config.yaml`
 是未启用的外部 Collector 示例，不是 K8s 清单，不要 `kubectl apply -f` 整个目录。
-当前 Python collector 只接收 OTLP HTTP JSON traces，无 OTel Logs/stdout 采集。
+当前 Python collector 接收 OTLP HTTP JSON 和 protobuf traces。外部 Agent 需要能访问接收端。
 
 API 和新 runner 使用统一 Secret，模型 JSON、绑定 JSON 和 UI JSON/Nginx 配置均为 ConfigMap。
 旧 evaluation-models / evaluation-trigger / evaluation-runner 已由新 Secret 取代。
@@ -36,8 +36,8 @@ API 和新 runner 使用统一 Secret，模型 JSON、绑定 JSON 和 UI JSON/Ng
 
 ## 部署顺序
 
-当前清单使用本地镜像 `evaluation-worker:agent-registry-20261203`，需先执行
-`docker build -f Dockerfile.worker -t evaluation-worker:agent-registry-20261203 .` 并导入 K8s 节点。
+当前清单使用本地镜像 `evaluation-worker:refund-glm-20261208`，需先执行
+`docker build -f Dockerfile.worker -t evaluation-worker:refund-glm-20261208 .` 并导入 K8s 节点。
 此标签尚未发布到 Docker Hub。已有数据升级前，按照
 下方升级流程确认存储版本。只有仍在使用旧 ES 索引布局时，才按存储文档迁移。
 修改 `evaluation-storage` 后需要重启 API；新建 runner Job 自动加载新配置。
@@ -49,10 +49,10 @@ API 和新 runner 使用统一 Secret，模型 JSON、绑定 JSON 和 UI JSON/Ng
 5. 通过 API 导入 Dataset、创建 Environment、保存每个 target Config，再运行评测。
 
 ```bash
-docker build -f Dockerfile.worker -t evaluation-worker:agent-registry-20261203 .
+docker build -f Dockerfile.worker -t evaluation-worker:refund-glm-20261208 .
 # ES 使用与现有磁盘一致的版本；本地无镜像时才从官方仓库拉取。
 docker pull docker.io/library/elasticsearch:8.19.23
-bash deploy/kubernetes/import-local-image.sh evaluation-worker:agent-registry-20261203 docker.io/library/elasticsearch:8.19.23
+bash deploy/kubernetes/import-local-image.sh evaluation-worker:refund-glm-20261208 docker.io/library/elasticsearch:8.19.23
 kubectl --context docker-desktop create namespace evaluation --dry-run=client -o yaml | kubectl --context docker-desktop apply -f -
 PYTHONPATH=src python3 deploy/kubernetes/render_secrets.py --config .env | kubectl --context docker-desktop apply -f -
 kubectl --context docker-desktop apply -f deploy/kubernetes/elasticsearch.yaml
@@ -93,7 +93,7 @@ API 和后续 worker 使用同一标签：
 
 ```bash
 kubectl -n evaluation patch deployment evaluation-api --type strategic -p \
-  '{"spec":{"template":{"spec":{"containers":[{"name":"api","image":"evaluation-worker:agent-registry-20261203","env":[{"name":"EVAL_WORKER_IMAGE","value":"evaluation-worker:agent-registry-20261203"}]}]}}}}'
+  '{"spec":{"template":{"spec":{"containers":[{"name":"api","image":"evaluation-worker:refund-glm-20261208","env":[{"name":"EVAL_WORKER_IMAGE","value":"evaluation-worker:refund-glm-20261208"}]}]}}}}'
 kubectl -n evaluation rollout status deployment/evaluation-api --timeout=120s
 kubectl -n evaluation set image deployment/evaluation-ui nginx=evaluation-ui:agent-registry-20261203
 kubectl -n evaluation rollout status deployment/evaluation-ui --timeout=120s
@@ -127,6 +127,102 @@ kubectl apply -f deploy/kubernetes/agent-runtime-rbac.yaml
 发布新 Agent 版本后才采用更新的 profile。默认 standalone 模式使用现有管理 token。启用 token 认证的部署，
 需通过 `evaluation-credentials` 安全注入独立 `EVAL_ADMIN_TOKEN` 才能新增或变更 Secret 绑定和托管 profile。
 详见 [Target 与运行配置](../../docs/target-runtime.md#operations)和 [Codex 搭建](../../docs/codex-agent.md)。
+
+## 从已支持 Agent 的版本升级到退款评测
+
+本节以已部署 `agent-registry-20261203` 或等效 Agent 注册功能的集群为起点。从纯 Guardrail
+版本升级的集群先完成上一节，包括更新 UI。已有项目、ES 索引和 PVC 可继续使用，
+本轮后端变更无需迁移数据。
+
+### 1. 更新评测 API 和新建 Worker Job
+
+从包含本轮代码的后端源码构建 `Dockerfile.worker`，为新镜像指定唯一 tag，并推送到集群
+节点可访问的仓库或导入所有相关节点。在部署来源同时替换下列两处，再滚动更新 API。
+
+```bash
+docker build -f Dockerfile.worker -t evaluation-worker:refund-eval-v1 .
+```
+
+| 位置 | 字段 |
+|---|---|
+| `Deployment/evaluation-api` | 容器 `api` 的 `image` |
+| `ConfigMap/evaluation-api-config` | `EVAL_WORKER_IMAGE` |
+
+如果以前通过 `kubectl patch` 在 API Deployment 的 `env` 中设置了 `EVAL_WORKER_IMAGE`，
+同步更新这个值，因为它优先于 ConfigMap。用 `kubectl -n evaluation rollout status deployment/evaluation-api`
+确认 API 已就绪，再检查新评测 Job 的 Pod 镜像。已有运行保留各自创建时的版本。
+
+如需在界面配置本节的两种评分模式，从主仓库根目录构建新 UI 镜像并更新
+`Deployment/evaluation-ui` 的 `nginx` 容器。
+
+```bash
+docker build -f web/Dockerfile.evaluation -t evaluation-ui:refund-eval-v1 web
+```
+
+### 2. 部署退款 Agent 服务
+
+LangChain、LangGraph 和 Google ADK 共用一个镜像、一个 Deployment 和一个 ClusterIP Service。
+HTTP 路径决定执行哪个 SDK。三个框架都使用现有项目 ES 中的 Agent runtime profile `glm-dev`。
+`refund-agent` 从该 profile 读取模型名及服务地址，每次请求重新读取。
+当前 `glm-4.7` 的 Codex profile 使用智谱 `/api/v1`，退款服务使用同一供应商和同一密钥的
+Anthropic 兼容路径 `/api/anthropic`。模型配置可在评测管理 **Agents → Managed Codex profiles**
+查看。Deployment 只固定项目、profile ID 和允许绑定的 Secret 名称。
+
+- `codex-glm-provider` 的 `token` 键提供现有 GLM 密钥。
+- `refund-agent-access` 的 `token` 键用于平台调用退款服务。首次部署生成随机值并通过管道创建，
+  已有 Secret 时复用。调用地址和 Secret **名称**保存在 ES 的 Agent 注册表中。
+- API 从 `refund-agent-access` 注入 `EVAL_REFUND_JUDGE_TOKEN`，供 **Try it** 调用
+  `/judge`。退款 Target 的 Worker 使用注册表里绑定的同一调用凭据；GLM 密钥由
+  `refund-agent` 持有。System One 和订单规则可以在 Worker 内执行。
+
+首次创建调用 Secret 时使用以下命令。
+
+```bash
+python3 -c 'import secrets,sys; sys.stdout.write(secrets.token_urlsafe(48))' | kubectl -n evaluation create secret generic refund-agent-access --from-file=token=/dev/stdin
+```
+
+在后端仓库根目录构建退款镜像。将 `WORKER_IMAGE` 换成步骤 1 构建的实际 Worker 标签，
+并保证两者均可由集群节点拉取或读取。
+
+```bash
+docker build -f deploy/Dockerfile.refund-agent \
+  --build-arg WORKER_IMAGE=evaluation-worker:refund-eval-v1 \
+  -t evaluation-refund-agent:glm-20261208-v2 .
+kubectl -n evaluation apply -f deploy/kubernetes/refund-agent.yaml
+kubectl -n evaluation rollout status deployment/refund-agent --timeout=150s
+```
+
+已有集群若采用镜像补丁升级，只在 `evaluation-api` 的 `api` 容器补上清单里的
+`EVAL_REFUND_JUDGE_TOKEN` Secret 引用即可。保留现有 ConfigMap 和 ES 配置。
+
+平台 Worker 将 `traceparent` 随 Agent 请求发送。退款服务返回真实工具调用的标识、时间、
+参数与回执，Worker 把工具调用转为 OTLP 子 span，交给当前 run 的 Collector 写入 ES。
+报告的样本证据保留查单和退款回执，并对查单顺序及 `pending` 回执独立运行规则。
+框架原生 span 的完整回放仍通过 [本地 CLI](../../docs/decision-model-local-testing.md) 验证。
+
+### 3. 在 UI 发起退款测评
+
+在有权限的集群上执行以下初始化命令。脚本通过当前 API 创建示例记录，复用已存在的同名配置。
+可以加 `--run all` 为每个框架触发一次单样本测评。
+
+```bash
+kubectl -n evaluation exec -i deployment/evaluation-api -c api -- python - \
+  < scripts/seed_refund_agents.py
+```
+
+在 `/<project>/evaluation/admin/cleanup` 的 **Agents → External agents** 核对以下地址。
+三个 Target 都绑定 `refund-agent-access`。如需编辑注册地址，在这里保存即可。
+
+| Target ID | Endpoint URL |
+|---|---|
+| `refund-langchain` | `http://refund-agent.evaluation.svc.cluster.local:8003/invoke/langchain` |
+| `refund-langgraph` | `http://refund-agent.evaluation.svc.cluster.local:8003/invoke/langgraph` |
+| `refund-adk` | `http://refund-agent.evaluation.svc.cluster.local:8003/invoke/adk` |
+
+在 **Agent → Evaluation** 选一个 **Refund** Target。初始配置使用
+**Refund SDK · Order 4471** Dataset 和 **Refund SDK · Kubernetes** Runner profile。
+点击 **Run evaluation**，报告包含订单核验规则、System One 和 Hybrid 三项结果。
+两个回答相关性 Evaluator 都使用决策 mock，Hybrid 通过同一个 GLM 服务提取陈述并解释。
 
 ## 初始化业务数据与配置
 
