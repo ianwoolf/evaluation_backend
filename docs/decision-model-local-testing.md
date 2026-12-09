@@ -1,5 +1,81 @@
 # Local decision model testing
 
+## 在 AgentEval 看懂并配置一个 Evaluator
+
+打开 **Agent → Evaluators**。Evaluator 定义怎样判分，Benchmark 提供样本，Target 是被调用的 Agent。
+在 **Execution** 编辑的是评分方法。保存草稿会更新 ES 中该 Evaluator 的 `draft.execution`，
+发布会把配置写入一个独立版本。Agent Dataset 绑定的是具体 Evaluator 版本。
+发起测评时 API 从 ES 解析绑定并保存运行快照，Worker 按快照执行。历史报告可按当时的版本读回。
+
+在 **View execution settings sent to the Worker** 可以看到界面生成的配置。
+**Try it · test a sample** 填的是单次试跑用的样本，比如用户请求、Agent 回答和工具结果。
+
+### 检查已发生的事，选 Rule
+
+现有的 **Refund · Order verification**（ID `refund-order-rule`）是一个 Rule Evaluator。
+在 **Execution** 可看到它检查
+`final_state.order_check.verified_before_submission` 是否等于 `true`。
+这个布尔值由退款服务根据实际工具调用和回执生成。服务检查是否先查到订单可退款，再提交申请并取得
+`pending` 回执。Worker 读取布尔值，相等得 1，不相等得 0，缺少字段则报错。
+创建规则时可点 **Use the refund order verification rule** 填入配置和试跑样本。
+换场景时，选该 Agent 或适配层实际提供的证据字段。检查两个工具都被调用和检查它们的顺序是两件事。
+
+### 先选 System One 或 Hybrid
+
+在 **Decision model (mock) → Execution** 选择评分流程。
+
+| 模式 | Evaluator 中填写的内容 | Worker 怎样算分 |
+| --- | --- | --- |
+| System One | 证据、固定题目、每题权重和模拟条件 | 用这一组题判断每条样本，计算数值题的加权平均。 |
+| Hybrid | 证据、问题生成模型 ID、生成提示和逐项模拟条件 | 将提示和样本证据交给 LLM，生成问题及证据片段。mock 逐项返回 0 或 1，最终分数是通过的比例。 |
+
+`inputs` 选择从每条样本提供哪些数据。`input` 是用户请求及其他输入，`actual_output` 是 Agent 最终回答，
+`expected_output` 是 Benchmark 参考答案，`tools_called` 是观测到的工具调用，`final_state` 是 Agent
+服务返回的结构化结果。数据路径以其中一个字段为起点，例如 `final_state.order_check.verified_before_submission`。
+
+**System One** 在表单里编辑题目和权重。下面是一道直接读取布尔证据的示例。加第二道题后，权重 2 的
+题目在平均分里的贡献是权重 1 题目的两倍。mock 按字段或关键词条件返回结果。
+每题的证据下拉框只显示已勾选的证据；用 **Custom field inside** 可以填写任意嵌套字段。
+点击 **Add tool-call question** 会选中 `tools_called`，再在 **Mock settings** 填工具名。
+它检查该工具是否出现在实际调用记录里。已有的退款顺序规则继续检查是否先查单再提交退款。
+
+```json
+{
+  "engine": "decision",
+  "eval_mode": "system_one",
+  "inputs": ["final_state"],
+  "questions": {
+    "order_checked": {
+      "type": "noul",
+      "instructions": "提交退款前是否核验了订单？",
+      "weight": 2,
+      "mock": {"path": "final_state.order_check.verified_before_submission"}
+    }
+  }
+}
+```
+
+**Hybrid** 在 **Question generation prompt** 写清楚关注什么、怎样构造是非题。平台给 LLM 传入所选字段，
+并要求返回 `items` 列表，每项包含 `question` 和 `evidence`。mock 可以检查生成的 `item.evidence`、
+`item.question` 或已选中的样本字段。报告展示生成的题目、证据和结果。
+当前 LLM 通过平台模型注册表调用，决策步骤仍由本地 mock 执行。
+
+```json
+{
+  "engine": "decision",
+  "eval_mode": "hybrid",
+  "inputs": ["input", "actual_output"],
+  "model_id": "glm-dev",
+  "extraction_prompt": "提取回答的事实陈述。对每条陈述，生成一个判断其是否回应用户请求的是非题，并保留陈述作为证据。",
+  "mock": {"path": "item.evidence", "operator": "contains_any", "value": ["退款", "到账"]}
+}
+```
+
+两个退款示例使用同一套通用配置。可以在 UI 修改问题、权重、生成提示和 mock 关键词，再发布新版本。
+历史快照中的 `metric: refund_answer_relevancy` 仍由旧版 DeepEval 适配器执行。新版示例使用布尔 mock，
+样例分数与旧版的 0.9/0.1 概率模拟有区别。参考 [DeepEval Eval Modes](https://deepeval.com/docs/evaluation-eval-modes)
+和 [JevEval 自定义问题](https://deepeval.com/docs/metrics-jev-eval)。
+
 From the backend checkout, start the mock service with the installed backend dependencies.
 
 ```sh
@@ -57,7 +133,7 @@ CLI 按样本输出 run_id、sample_id、trace_id。使用这些标识回读相�
   --run-id RUN_ID --sample-id langgraph-4471 --trace-id TRACE_ID
 ```
 
-`system_one` 在 ES 回放后只调用确定性决策 mock；`hybrid` 由 Anthropic 提取陈述并解释，逐项判断用同一个 mock。使用 DeepEval 4.3.2 的 AnswerRelevancyMetric 计分；示例 mock 的退款关键词和概率仅用于接口测试。报告包含独立的订单调用核验、逐题输出、confidence 和实际回退原因。原生 SDK span 提供调用身份和框架信息，演示工具额外记录参数与回执。缺失所需证据时返回 insufficient_evidence。已有 DECISION 类型的 scorer 也可使用下列 execution：
+`system_one` 在 ES 回放后只调用确定性决策 mock，`hybrid` 由 Anthropic 提取陈述并解释，逐项判断用同一个 mock。CLI 保留早期的 DeepEval 4.3.2 AnswerRelevancyMetric，用于验收原生 SDK span 和历史快照。报告包含订单调用核验、逐题输出、confidence 和回退原因。缺失所需证据时返回 insufficient_evidence。这个旧版 execution 仍可读取：
 
 ```json
 {"engine":"decision","metric":"refund_answer_relevancy","eval_mode":"system_one"}

@@ -490,8 +490,15 @@ def start_run(request, x_project_id, idempotency_key, cluster, service, *, compa
     job['metadata']['name'] = name
     job['metadata']['labels']['project'] = project_label(x_project_id)
     job['metadata']['annotations'] = {PREFIX + 'project': x_project_id, PREFIX + 'record': json.dumps(record), PREFIX + 'request-hash': digest}
+    judge_model_ids = {
+        execution['model_id']
+        for binding in bindings
+        for scorer in binding['scorer_metadata'].get('evaluation', {}).get('scorers', {}).values()
+        if (execution := scorer.get('execution') or {}).get('engine') in ('llm_judge', 'decision')
+        and execution.get('model_id')
+    }
     job['spec']['template']['spec']['containers'][0]['env'].extend([
-        {'name':'EVAL_JUDGE_MODEL_IDS','value':json.dumps(sorted({c['execution']['model_id'] for b in bindings for c in b['scorer_metadata'].get('evaluation',{}).get('scorers',{}).values() if c.get('execution',{}).get('engine')=='llm_judge'}))},
+        {'name':'EVAL_JUDGE_MODEL_IDS','value':json.dumps(sorted(judge_model_ids))},
         {'name':'EVAL_CONCURRENCY','value':str(concurrency)},
         {'name': 'EVAL_SCORING_ENABLED', 'value': str(context.get('feature_modes', feature_modes)['scoring_enabled']).lower()},
         {'name': 'EVAL_DATASET_VERSION', 'value': str(request.dataset_version)},

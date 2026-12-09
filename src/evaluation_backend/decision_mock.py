@@ -15,7 +15,7 @@ logger = logging.getLogger(__name__)
 class MockCondition(BaseModel):
     model_config = ConfigDict(extra='forbid')
     path: str = Field(pattern=PATH, max_length=256)
-    operator: Literal['value', 'equals', 'not_equals', 'contains'] = 'value'
+    operator: Literal['value', 'equals', 'not_equals', 'contains', 'contains_any', 'tool_called'] = 'value'
     value: Any = None
     compare_path: str | None = Field(default=None, pattern=PATH, max_length=256)
 
@@ -24,6 +24,15 @@ class MockCondition(BaseModel):
         sources = int('value' in self.model_fields_set) + int(self.compare_path is not None)
         if sources != int(self.operator != 'value'):
             raise ValueError('Comparison requires exactly one literal or compare_path')
+        if self.operator == 'contains_any':
+            if (self.compare_path or not isinstance(self.value, list) or not 1 <= len(self.value) <= 64
+                    or any(not isinstance(word, str) or not word.strip() or len(word) > 120 for word in self.value)):
+                raise ValueError('Keyword matching requires a list of 1 to 64 nonempty strings')
+            self.value = [word.strip() for word in self.value]
+        if self.operator == 'tool_called':
+            if self.compare_path or not isinstance(self.value, str) or not 1 <= len(self.value.strip()) <= 128:
+                raise ValueError('Tool-call checks require a tool name')
+            self.value = self.value.strip()
         return self
 
 
@@ -92,6 +101,14 @@ def evaluate_condition(state, condition):
     expected = lookup(state, condition.compare_path) if condition.compare_path else condition.value
     if expected is MISSING:
         return MISSING
+    if condition.operator == 'tool_called':
+        if not isinstance(actual, list):
+            return MISSING
+        return any(expected in tool_call_names(call) for call in actual)
+    if condition.operator == 'contains_any':
+        if not isinstance(actual, str):
+            return MISSING
+        return any(word.casefold() in actual.casefold() for word in expected)
     if condition.operator == 'contains':
         if isinstance(actual, str) and isinstance(expected, str):
             return expected.casefold() in actual.casefold()
@@ -100,6 +117,15 @@ def evaluate_condition(state, condition):
         return MISSING
     equal = type(actual) is type(expected) and actual == expected
     return equal if condition.operator == 'equals' else not equal
+
+
+def tool_call_names(call):
+    if isinstance(call, str):
+        return (call,)
+    if not isinstance(call, dict):
+        return ()
+    tool = call.get('tool')
+    return (call.get('name'), tool.get('id') if isinstance(tool, dict) else None)
 
 
 def decide(request: DecisionRequest) -> DecisionResponse:
