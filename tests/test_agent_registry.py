@@ -8,6 +8,35 @@ REGISTRY = '/api/v1/evaluations/admin/agent-registry'
 API = '/api/v1/evaluations'
 
 
+def test_browser_management_session_expires_and_protects_registry_writes(setup, monkeypatch):
+    from evaluation_backend import cleanup_admin
+
+    client, _, _, headers = setup
+    path = API + '/admin/session'
+    project = {'X-Project-ID': 'p'}
+    now = 1_800_000_000
+    monkeypatch.setattr(cleanup_admin, 'time', lambda: now)
+    assert client.get(path, headers=project).status_code == 401
+    login = client.post(path, headers=headers)
+    assert login.json() == {'remaining_seconds': 7200}
+    assert 'HttpOnly' in login.headers['set-cookie']
+    assert 'SameSite=strict' in login.headers['set-cookie']
+    assert 'Max-Age=7200' in login.headers['set-cookie']
+    assert client.get(path, headers=project).json() == {'remaining_seconds': 7200}
+    assert client.get(REGISTRY, headers={'X-Project-ID': 'q'}).status_code == 401
+    current = client.get(REGISTRY, headers=project).json()
+    payload = {'revision': current['revision'], 'registry': current['registry']}
+    assert client.put(REGISTRY, headers={**project, 'Origin':'http://other.test'}, json=payload).status_code == 403
+    assert client.put(REGISTRY, headers={**project, 'Origin':'http://testserver'}, json=payload).status_code == 200
+    assert client.post(path, headers={**project, 'Origin':'http://testserver'}).status_code == 401
+    assert client.delete(path, headers={**project, 'Origin':'http://testserver'}).status_code == 204
+    assert client.get(path, headers=project).status_code == 401
+    assert client.post(path, headers=headers).status_code == 200
+    now += 7200
+    assert client.get(path, headers=project).status_code == 401
+    assert client.get(REGISTRY, headers=headers).status_code == 200
+
+
 def test_import_override_scope_and_concurrent_edit(setup, monkeypatch):
     client, _, _, headers = setup
     monkeypatch.setenv('EVAL_AGENT_TARGETS', '{"p":{"agent":"http://old.test/invoke"},"q":{"agent":"http://q.test/invoke"}}')

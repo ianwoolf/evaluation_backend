@@ -6,4 +6,4 @@ COPY src/ /app/src/
 RUN pip install --no-cache-dir '.[refund]'
 ENV PYTHONPATH=/app/src
 USER worker
-ENTRYPOINT ["python", "-m", "uvicorn", "evaluation_backend.refund_service:app", "--host", "0.0.0.0", "--port", "8003"]
+ENTRYPOINT ["python", "-m", "uvicorn", "evaluation_backend.refund.service:app", "--host", "0.0.0.0", "--port", "8003"]

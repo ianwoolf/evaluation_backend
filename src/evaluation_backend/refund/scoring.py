@@ -111,11 +111,23 @@ def measure_refund(evidence, mode):
             raise ValueError('Refund relevance requires a nonempty prompt and answer')
         case = LLMTestCase(input=prompt, actual_output=output)
         metric.measure(case, _show_indicator=False)
+        details = {}
+        if mode == 'system_one':
+            # DeepEval 4.3.2 uses this spec for the same question order and weights.
+            spec = metric._system_one_eval_spec(case)
+            if spec:
+                details['questions'] = {f'q_{index}': {'text': question.text, 'weight': question.weight}
+                                        for index, question in enumerate(spec.questions)}
+        else:
+            details['statements'] = [
+                {'text': statement, **verdict.model_dump(mode='json')}
+                for statement, verdict in zip(metric.statements, metric.verdicts)
+            ]
         return {'score': metric.score, 'confidence': metric.confidence, 'reason': metric.reason,
                 'passed': metric.success, 'metric': 'AnswerRelevancyMetric', 'mode': mode,
                 'decision_provider': mock.get_model_name(), 'source': 'mock',
                 'llm': judge.name if judge else None, 'decisions': mock.calls,
-                'fallback_reason': getattr(metric, 'system_one_fallback_reason', None)}
+                'fallback_reason': getattr(metric, 'system_one_fallback_reason', None), **details}
     finally:
         if judge:
             judge.model.close()

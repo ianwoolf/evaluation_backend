@@ -11,11 +11,9 @@ from opentelemetry.trace.propagation.tracecontext import TraceContextTextMapProp
 from pydantic import BaseModel, Field
 from starlette.concurrency import run_in_threadpool
 
-from evaluation_backend.agent_registry import read_registry
 from evaluation_backend.agent_target import text_input
-from evaluation_backend.refund_agents import RefundModel, run_refund_agent
-from evaluation_backend.refund_local import refund_order_check
-from evaluation_backend.storage.service import get_service
+from evaluation_backend.refund.agents import RefundModel, run_refund_agent
+from evaluation_backend.refund.local import refund_order_check
 
 app = FastAPI(title="Refund Agent")
 Framework = Literal["langchain", "langgraph", "adk"]
@@ -38,15 +36,14 @@ def authorize(authorization: str = Header(default="")):
 
 
 def model_settings():
-    registry, _ = read_registry(get_service(), os.environ["REFUND_PROJECT_ID"])
-    profile = registry.runtime_profiles.get(os.environ["REFUND_GLM_PROFILE"])
-    if not profile or profile.secret != os.environ["REFUND_GLM_SECRET_NAME"]:
-        raise HTTPException(503, "Refund GLM profile or Secret reference is unavailable")
-    # This deployment binds a Zhipu GLM token. Allow only that provider's verified origin.
-    origin = "https://open.bigmodel.cn"
-    if profile.base_url.rstrip("/") not in {origin + "/api/v1", origin + "/api/anthropic"}:
-        raise HTTPException(503, "Refund GLM profile must use the Zhipu API")
-    return RefundModel(profile.model, origin + "/api/anthropic", os.environ["REFUND_GLM_API_KEY"])
+    model = os.getenv("REFUND_GLM_MODEL", "").strip()
+    token = os.getenv("REFUND_GLM_API_KEY", "")
+    if not model or not token:
+        raise HTTPException(503, "Refund GLM model or API key is not configured")
+    base_url = os.getenv("REFUND_GLM_BASE_URL", "").rstrip("/")
+    if base_url != "https://open.bigmodel.cn/api/anthropic":
+        raise HTTPException(503, "Refund GLM endpoint must use the Zhipu Anthropic API")
+    return RefundModel(model, base_url, token)
 
 
 def components(framework):

@@ -3,7 +3,21 @@ import pytest
 
 pytest.importorskip("anthropic")
 
-from evaluation_backend import refund_service
+from evaluation_backend.refund import service as refund_service
+
+
+def test_deployment_loads_glm_settings_without_a_managed_profile(monkeypatch):
+    monkeypatch.setenv("REFUND_GLM_MODEL", "glm-test")
+    monkeypatch.setenv("REFUND_GLM_BASE_URL", "https://open.bigmodel.cn/api/anthropic")
+    monkeypatch.setenv("REFUND_GLM_API_KEY", "fixture-token")
+    assert refund_service.model_settings().name == "glm-test"
+    with TestClient(refund_service.app) as client:
+        assert client.get("/ready").json() == {"status": "ok", "model": "glm-test"}
+        monkeypatch.setenv("REFUND_GLM_BASE_URL", "https://other.test/api/anthropic")
+        assert client.get("/ready").status_code == 503
+        monkeypatch.setenv("REFUND_GLM_BASE_URL", "https://open.bigmodel.cn/api/anthropic")
+        monkeypatch.delenv("REFUND_GLM_API_KEY")
+        assert client.get("/ready").status_code == 503
 
 
 @pytest.mark.parametrize(("flags", "sampled"), [("01", True), ("03", True), ("00", False)])

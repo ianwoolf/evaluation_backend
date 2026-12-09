@@ -47,7 +47,7 @@ def test_three_sdks_and_two_modes_from_es(tmp_path):
     envfile = tmp_path / '.env'
     envfile.write_text(f'ANTHROPIC_BASE_URL=http://127.0.0.1:{server.server_port}\n'
                        'ANTHROPIC_AUTH_TOKEN=fixture\nANTHROPIC_MODEL=claude-sonnet-4-20250514\n')
-    cli = [sys.executable, '-m', 'evaluation_backend.refund_local', '--env-file', str(envfile)]
+    cli = [sys.executable, '-m', 'evaluation_backend.refund.local', '--env-file', str(envfile)]
     try:
         run = subprocess.run(cli + ['run'], capture_output=True, text=True, timeout=180)
         assert run.returncode == 0, run.stderr[-4000:]

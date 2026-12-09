@@ -106,7 +106,7 @@ kubectl -n evaluation rollout status deployment/evaluation-ui --timeout=120s
 ### 启用 Agent 评测时
 
 打开 `/<project>/evaluation/admin/cleanup`，用管理 token 解锁，再进入 **Agents**。将 **External agents**
-与 **Managed Codex profiles** 按需保存到现有项目的 ES。外部 Agent 使用现有 Target ID 关联 endpoint；
+与 **Managed Agent profiles** 按需保存到现有项目的 ES。外部 Agent 使用现有 Target ID 关联 endpoint；
 托管 Codex 使用 Model ID 关联镜像、模型、Provider URL 和 Secret 名称。
 
 在部署本机且有相应权限时，可用以下命令查看管理 token：
@@ -161,68 +161,7 @@ docker build -f web/Dockerfile.evaluation -t evaluation-ui:refund-eval-v1 web
 
 ### 2. 部署退款 Agent 服务
 
-LangChain、LangGraph 和 Google ADK 共用一个镜像、一个 Deployment 和一个 ClusterIP Service。
-HTTP 路径决定执行哪个 SDK。三个框架都使用现有项目 ES 中的 Agent runtime profile `glm-dev`。
-`refund-agent` 从该 profile 读取模型名及服务地址，每次请求重新读取。
-当前 `glm-4.7` 的 Codex profile 使用智谱 `/api/v1`，退款服务使用同一供应商和同一密钥的
-Anthropic 兼容路径 `/api/anthropic`。模型配置可在评测管理 **Agents → Managed Codex profiles**
-查看。Deployment 只固定项目、profile ID 和允许绑定的 Secret 名称。
-
-- `codex-glm-provider` 的 `token` 键提供现有 GLM 密钥。
-- `refund-agent-access` 的 `token` 键用于平台调用退款服务。首次部署生成随机值并通过管道创建，
-  已有 Secret 时复用。调用地址和 Secret **名称**保存在 ES 的 Agent 注册表中。
-- API 从 `refund-agent-access` 注入 `EVAL_REFUND_JUDGE_TOKEN`，供 **Try it** 调用
-  `/judge`。退款 Target 的 Worker 使用注册表里绑定的同一调用凭据；GLM 密钥由
-  `refund-agent` 持有。System One 和订单规则可以在 Worker 内执行。
-
-首次创建调用 Secret 时使用以下命令。
-
-```bash
-python3 -c 'import secrets,sys; sys.stdout.write(secrets.token_urlsafe(48))' | kubectl -n evaluation create secret generic refund-agent-access --from-file=token=/dev/stdin
-```
-
-在后端仓库根目录构建退款镜像。将 `WORKER_IMAGE` 换成步骤 1 构建的实际 Worker 标签，
-并保证两者均可由集群节点拉取或读取。
-
-```bash
-docker build -f deploy/Dockerfile.refund-agent \
-  --build-arg WORKER_IMAGE=evaluation-worker:refund-eval-v1 \
-  -t evaluation-refund-agent:glm-20261208-v2 .
-kubectl -n evaluation apply -f deploy/kubernetes/refund-agent.yaml
-kubectl -n evaluation rollout status deployment/refund-agent --timeout=150s
-```
-
-已有集群若采用镜像补丁升级，只在 `evaluation-api` 的 `api` 容器补上清单里的
-`EVAL_REFUND_JUDGE_TOKEN` Secret 引用即可。保留现有 ConfigMap 和 ES 配置。
-
-平台 Worker 将 `traceparent` 随 Agent 请求发送。退款服务返回真实工具调用的标识、时间、
-参数与回执，Worker 把工具调用转为 OTLP 子 span，交给当前 run 的 Collector 写入 ES。
-报告的样本证据保留查单和退款回执，并对查单顺序及 `pending` 回执独立运行规则。
-框架原生 span 的完整回放仍通过 [本地 CLI](../../docs/decision-model-local-testing.md) 验证。
-
-### 3. 在 UI 发起退款测评
-
-在有权限的集群上执行以下初始化命令。脚本通过当前 API 创建示例记录，复用已存在的同名配置。
-可以加 `--run all` 为每个框架触发一次单样本测评。
-
-```bash
-kubectl -n evaluation exec -i deployment/evaluation-api -c api -- python - \
-  < scripts/seed_refund_agents.py
-```
-
-在 `/<project>/evaluation/admin/cleanup` 的 **Agents → External agents** 核对以下地址。
-三个 Target 都绑定 `refund-agent-access`。如需编辑注册地址，在这里保存即可。
-
-| Target ID | Endpoint URL |
-|---|---|
-| `refund-langchain` | `http://refund-agent.evaluation.svc.cluster.local:8003/invoke/langchain` |
-| `refund-langgraph` | `http://refund-agent.evaluation.svc.cluster.local:8003/invoke/langgraph` |
-| `refund-adk` | `http://refund-agent.evaluation.svc.cluster.local:8003/invoke/adk` |
-
-在 **Agent → Evaluation** 选一个 **Refund** Target。初始配置使用
-**Refund SDK · Order 4471** Dataset 和 **Refund SDK · Kubernetes** Runner profile。
-点击 **Run evaluation**，报告包含订单核验规则、System One 和 Hybrid 三项结果。
-两个回答相关性 Evaluator 都使用决策 mock，Hybrid 通过同一个 GLM 服务提取陈述并解释。
+见 [退款 Agent Demo](../../src/evaluation_backend/refund/README.md)。退款是独立外部 Agent，部署目录包含源码、Kubernetes 清单、镜像构建和初始化脚本。
 
 ## 初始化业务数据与配置
 

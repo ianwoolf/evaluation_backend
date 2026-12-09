@@ -2,10 +2,13 @@
 import hmac
 import os
 import re
+import secrets
 from datetime import datetime, timezone
+from time import time
 from typing import Literal
+from urllib.parse import urlsplit
 
-from fastapi import APIRouter, Depends, Header, HTTPException, Query
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, Response
 
 from evaluation_backend.observability import event
 from evaluation_backend.runs import TERMINAL_STATUSES, kube, owned, project_label
@@ -18,15 +21,80 @@ from evaluation_backend.storage.service import get_service
 from evaluation_backend.upload_api import cleanup_run
 
 
-def authorize_admin(authorization: str = Header(default='')):
+ADMIN_SESSION_TTL = 2 * 60 * 60
+ADMIN_SESSION_COOKIE = 'evaluation_admin_session'
+ADMIN_PATH = '/api/v1/evaluations/admin'
+
+
+def management_token():
     token = os.getenv('EVAL_ADMIN_TOKEN') or os.getenv('EVAL_TRIGGER_TOKEN')
     if not token:
         raise HTTPException(503, 'Evaluation management credentials are not configured')
-    if not hmac.compare_digest(authorization, 'Bearer ' + token):
+    return token
+
+
+def session_signature(token, project, expiry, nonce):
+    payload = f'evaluation-admin-session\n{expiry}\n{nonce}\n{project}'.encode()
+    return hmac.digest(token.encode(), payload, 'sha256').hex()
+
+
+def authorize_admin(request: Request, authorization: str = Header(default='')):
+    token = management_token()
+    if authorization:
+        if hmac.compare_digest(authorization.encode(), ('Bearer ' + token).encode()):
+            return None
         raise HTTPException(401, 'Invalid management token')
+    project = request.headers.get('x-project-id', '')
+    session = request.cookies.get(ADMIN_SESSION_COOKIE, '')
+    match = re.fullmatch(r'(\d{1,12})\.([0-9a-f]{32})\.([0-9a-f]{64})', session)
+    if not match or not project:
+        raise HTTPException(401, 'Management session required')
+    expiry, nonce, signature = match.groups()
+    remaining = int(expiry) - int(time())
+    if remaining <= 0 or not hmac.compare_digest(signature, session_signature(token, project, expiry, nonce)):
+        raise HTTPException(401, 'Management session expired or invalid')
+    if request.method not in ('GET', 'HEAD'):
+        try:
+            origin = urlsplit(request.headers.get('origin', ''))
+        except ValueError:
+            raise HTTPException(403, 'Invalid origin') from None
+        if origin.scheme not in ('http', 'https') or origin.netloc != request.headers.get('host'):
+            raise HTTPException(403, 'Invalid origin')
+    return remaining
 
 
-router = APIRouter(prefix='/api/v1/evaluations/admin', dependencies=[Depends(authorize_admin)])
+router = APIRouter(prefix=ADMIN_PATH, dependencies=[Depends(authorize_admin)])
+
+
+@router.post('/session')
+def create_admin_session(request: Request, response: Response, x_project_id: str = Header(min_length=1),
+                         authorization: str = Header(default='')):
+    token = management_token()
+    if not hmac.compare_digest(authorization.encode(), ('Bearer ' + token).encode()):
+        raise HTTPException(401, 'Management token required')
+    expiry = int(time()) + ADMIN_SESSION_TTL
+    nonce = secrets.token_hex(16)
+    signature = session_signature(token, x_project_id, expiry, nonce)
+    secure = request.url.scheme == 'https' or request.headers.get('origin', '').startswith('https://')
+    response.set_cookie(ADMIN_SESSION_COOKIE, f'{expiry}.{nonce}.{signature}', max_age=ADMIN_SESSION_TTL,
+                        path=ADMIN_PATH, secure=secure, httponly=True, samesite='strict')
+    response.headers['Cache-Control'] = 'no-store'
+    return {'remaining_seconds': ADMIN_SESSION_TTL}
+
+
+@router.get('/session')
+def read_admin_session(response: Response, remaining=Depends(authorize_admin)):
+    if remaining is None:
+        raise HTTPException(401, 'Management session required')
+    response.headers['Cache-Control'] = 'no-store'
+    return {'remaining_seconds': remaining}
+
+
+@router.delete('/session', status_code=204)
+def clear_admin_session():
+    response = Response(status_code=204)
+    response.delete_cookie(ADMIN_SESSION_COOKIE, path=ADMIN_PATH, httponly=True, samesite='strict')
+    return response
 
 
 class GuardrailRegistryUpdate(BaseModel):

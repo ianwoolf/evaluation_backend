@@ -45,7 +45,7 @@ python3 -m venv /tmp/ae-refund-venv
 docker run --rm -d --name agenteval-refund-local-es -p 127.0.0.1:19200:9200 \
   -e discovery.type=single-node -e xpack.security.enabled=false \
   -e 'ES_JAVA_OPTS=-Xms384m -Xmx384m' elasticsearch:8.18.1
-/tmp/ae-refund-venv/bin/python -m evaluation_backend.refund_local --env-file .env run
+/tmp/ae-refund-venv/bin/python -m evaluation_backend.refund.local --env-file .env run
 ```
 
 CLI 从指定文件读取 `ANTHROPIC_BASE_URL`、`ANTHROPIC_AUTH_TOKEN` 和 `ANTHROPIC_MODEL`。三个框架共用合成订单 4471，每次独立会话执行查单和提交退款；返回的 pending 表示申请已受理。用 `run --framework langgraph` 可以只跑一个框架（也支持 langchain、adk）。执行 Agent 和 hybrid 裁判会调用指定的模型服务。LangSmith 只作 SDK 侧 OTel 导出；CLI 临时启动绑定回环地址的项目 Collector，收到的 span 进入本地 ES。工具业务数据来自 fixture。
@@ -53,7 +53,7 @@ CLI 从指定文件读取 `ANTHROPIC_BASE_URL`、`ANTHROPIC_AUTH_TOKEN` 和 `ANT
 CLI 按样本输出 run_id、sample_id、trace_id。使用这些标识回读相同 ES 数据：
 
 ```sh
-/tmp/ae-refund-venv/bin/python -m evaluation_backend.refund_local --mode system_one replay \
+/tmp/ae-refund-venv/bin/python -m evaluation_backend.refund.local --mode system_one replay \
   --run-id RUN_ID --sample-id langgraph-4471 --trace-id TRACE_ID
 ```
 

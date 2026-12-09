@@ -21,34 +21,25 @@ spec:
           type: RuntimeDefault
       containers:
       - name: agent
-        image: evaluation-refund-agent:glm-20261208-v2
+        image: evaluation-refund-agent:standalone-20261209
         imagePullPolicy: IfNotPresent
-        command: [python, -m, uvicorn, evaluation_backend.refund_service:app, --host, 0.0.0.0, --port, '8003']
+        command: [python, -m, uvicorn, evaluation_backend.refund.service:app, --host, 0.0.0.0, --port, '8003']
         ports:
         - containerPort: 8003
         readinessProbe:
           httpGet: {path: /ready, port: 8003}
         livenessProbe:
           httpGet: {path: /health, port: 8003}
-        envFrom:
-        - configMapRef: {name: evaluation-storage}
         env:
-        - {name: REFUND_PROJECT_ID, value: individual}
-        - {name: REFUND_GLM_PROFILE, value: glm-dev}
-        - {name: REFUND_GLM_SECRET_NAME, value: codex-glm-provider}
+        - {name: REFUND_GLM_MODEL, value: glm-4.7}
+        - {name: REFUND_GLM_BASE_URL, value: https://open.bigmodel.cn/api/anthropic}
         - {name: DEEPEVAL_TELEMETRY_OPT_OUT, value: '1'}
         - name: REFUND_GLM_API_KEY
           valueFrom:
-            secretKeyRef: {name: codex-glm-provider, key: token}
+            secretKeyRef: {name: glm-provider, key: token}
         - name: REFUND_AGENT_ACCESS_TOKEN
           valueFrom:
             secretKeyRef: {name: refund-agent-access, key: token}
-        - name: EVAL_ES_PASSWORD
-          valueFrom:
-            secretKeyRef: {name: evaluation-credentials, key: EVAL_ES_PASSWORD, optional: true}
-        - name: EVAL_ES_API_KEY
-          valueFrom:
-            secretKeyRef: {name: evaluation-credentials, key: EVAL_ES_API_KEY, optional: true}
         resources:
           requests: {cpu: 200m, memory: 512Mi}
           limits: {cpu: '2', memory: 1536Mi}

@@ -115,7 +115,7 @@ def refund_order_check(tools):
 
 
 def score(storage, run_id, sample_id, trace_id, modes):
-    from evaluation_backend.refund_trace import replay_trace
+    from evaluation_backend.refund.trace import replay_trace
     from evaluation_backend.executable_scorers import evaluate_execution
 
     deadline = time.monotonic() + 10
@@ -139,7 +139,7 @@ def score(storage, run_id, sample_id, trace_id, modes):
 
 
 def run_cases(storage, frameworks, modes, prompt):
-    from evaluation_backend.refund_agents import run_refund_agent
+    from evaluation_backend.refund.agents import run_refund_agent
 
     run_id = 'refund-' + uuid4().hex
     with collector(run_id) as (base, token):
